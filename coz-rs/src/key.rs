@@ -59,7 +59,38 @@ impl AsRef<[u8]> for Thumbprint {
 /// This module provides the internal trait used for algorithm dispatch.
 /// It is public to allow downstream crates to specify trait bounds.
 pub mod ops {
+    use std::convert::Infallible;
+
+    use p256::elliptic_curve::Generate;
+    use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
+
     use super::*;
+
+    /// Presents a `rand` 0.8 generator as a `rand_core` 0.10 one.
+    ///
+    /// The ECDSA curve crates take `rand_core` 0.10 generators while the
+    /// public API and `ed25519-dalek` 2 use `rand_core` 0.6; this keeps the
+    /// public RNG bounds stable.
+    struct CurveRng<'a, R>(&'a mut R);
+
+    impl<R: RngCore> TryRng for CurveRng<'_, R> {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+            Ok(self.0.next_u32())
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+            Ok(self.0.next_u64())
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+            self.0.fill_bytes(dst);
+            Ok(())
+        }
+    }
+
+    impl<R: RngCore + CryptoRng> TryCryptoRng for CurveRng<'_, R> {}
 
     /// Trait for algorithm-specific key operations.
     ///
@@ -96,7 +127,7 @@ pub mod ops {
         type VerifyingKeyInner = p256::ecdsa::VerifyingKey;
 
         fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p256::ecdsa::SigningKey::random(rng)
+            p256::ecdsa::SigningKey::generate_from_rng(&mut CurveRng(rng))
         }
 
         fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
@@ -115,7 +146,7 @@ pub mod ops {
         }
 
         fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8> {
-            let point = vk.to_encoded_point(false);
+            let point = vk.to_sec1_point(false);
             point.as_bytes()[1..].to_vec()
         }
 
@@ -132,7 +163,7 @@ pub mod ops {
                 Err(_) => return Vec::new(),
             };
             // Normalize to low-S for non-malleability (Coz spec requirement)
-            let normalized = sig.normalize_s().unwrap_or(sig);
+            let normalized = sig.normalize_s();
             normalized.to_bytes().to_vec()
         }
 
@@ -142,7 +173,7 @@ pub mod ops {
                 return false;
             };
             // Reject high-S signatures (Coz spec requires low-S only)
-            if sig.normalize_s().is_some() {
+            if sig.normalize_s() != sig {
                 return false;
             }
             // Use verify_prehash since digest is already hashed (cad = H(pay))
@@ -156,7 +187,7 @@ pub mod ops {
         type VerifyingKeyInner = p384::ecdsa::VerifyingKey;
 
         fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p384::ecdsa::SigningKey::random(rng)
+            p384::ecdsa::SigningKey::generate_from_rng(&mut CurveRng(rng))
         }
 
         fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
@@ -174,7 +205,7 @@ pub mod ops {
         }
 
         fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8> {
-            let point = vk.to_encoded_point(false);
+            let point = vk.to_sec1_point(false);
             point.as_bytes()[1..].to_vec()
         }
 
@@ -190,7 +221,7 @@ pub mod ops {
                 Err(_) => return Vec::new(),
             };
             // Normalize to low-S for non-malleability (Coz spec requirement)
-            let normalized = sig.normalize_s().unwrap_or(sig);
+            let normalized = sig.normalize_s();
             normalized.to_bytes().to_vec()
         }
 
@@ -200,7 +231,7 @@ pub mod ops {
                 return false;
             };
             // Reject high-S signatures (Coz spec requires low-S only)
-            if sig.normalize_s().is_some() {
+            if sig.normalize_s() != sig {
                 return false;
             }
             vk.verify_prehash(digest, &sig).is_ok()
@@ -213,7 +244,7 @@ pub mod ops {
         type VerifyingKeyInner = p521::ecdsa::VerifyingKey;
 
         fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p521::ecdsa::SigningKey::random(rng)
+            p521::ecdsa::SigningKey::generate_from_rng(&mut CurveRng(rng))
         }
 
         fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
@@ -231,7 +262,7 @@ pub mod ops {
         }
 
         fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8> {
-            let point = vk.to_encoded_point(false);
+            let point = vk.to_sec1_point(false);
             point.as_bytes()[1..].to_vec()
         }
 
@@ -247,7 +278,7 @@ pub mod ops {
                 Err(_) => return Vec::new(),
             };
             // Normalize to low-S for non-malleability (Coz spec requirement)
-            let normalized = sig.normalize_s().unwrap_or(sig);
+            let normalized = sig.normalize_s();
             normalized.to_bytes().to_vec()
         }
 
@@ -257,7 +288,7 @@ pub mod ops {
                 return false;
             };
             // Reject high-S signatures (Coz spec requires low-S only)
-            if sig.normalize_s().is_some() {
+            if sig.normalize_s() != sig {
                 return false;
             }
             vk.verify_prehash(digest, &sig).is_ok()
@@ -759,9 +790,9 @@ mod tests {
 
             // Parse signature and check it's already normalized
             let parsed = p256::ecdsa::Signature::from_slice(&sig).unwrap();
-            // normalize_s returns None if already low-S
+            // normalize_s is the identity on low-S signatures
             assert!(
-                parsed.normalize_s().is_none(),
+                parsed.normalize_s() == parsed,
                 "Generated signature should be low-S"
             );
         }

@@ -113,10 +113,7 @@ where
     let tmb = key.thumbprint().to_b64();
 
     // Output in Coz JSON key format (field order: alg, prv, pub, tmb)
-    println!(
-        r#"{{"alg":"{}","prv":"{}","pub":"{}","tmb":"{}"}}"#,
-        alg, prv, pub_key, tmb
-    );
+    println!(r#"{{"alg":"{alg}","prv":"{prv}","pub":"{pub_key}","tmb":"{tmb}"}}"#);
 }
 
 /// Calculate and print the thumbprint for a key.
@@ -193,10 +190,10 @@ fn cmd_sign(coz: CozInput, key: KeyInput) -> Result<()> {
 
     // Validate alg and tmb match the signing key
     if pay_alg != alg {
-        anyhow::bail!("pay.alg '{}' does not match key.alg '{}'", pay_alg, alg);
+        anyhow::bail!("pay.alg '{pay_alg}' does not match key.alg '{alg}'");
     }
     if pay_tmb != tmb_b64 {
-        anyhow::bail!("pay.tmb '{}' does not match key.tmb '{}'", pay_tmb, tmb_b64);
+        anyhow::bail!("pay.tmb '{pay_tmb}' does not match key.tmb '{tmb_b64}'");
     }
 
     // Preserve exact input field order - just serialize as-is
@@ -209,7 +206,7 @@ fn cmd_sign(coz: CozInput, key: KeyInput) -> Result<()> {
     // Output Coz JSON
     let sig_b64 = Base64UrlUnpadded::encode_string(&sig);
     let pay_str = String::from_utf8(pay_bytes).context("pay is not valid UTF-8")?;
-    println!(r#"{{"pay":{},"sig":"{}"}}"#, pay_str, sig_b64);
+    println!(r#"{{"pay":{pay_str},"sig":"{sig_b64}"}}"#);
 
     Ok(())
 }
@@ -256,10 +253,10 @@ fn cmd_signpay(pay: PayInput, key: KeyInput) -> Result<()> {
 
     // Validate alg and tmb match the signing key
     if pay_alg != alg {
-        anyhow::bail!("pay.alg '{}' does not match key.alg '{}'", pay_alg, alg);
+        anyhow::bail!("pay.alg '{pay_alg}' does not match key.alg '{alg}'");
     }
     if pay_tmb != tmb_b64 {
-        anyhow::bail!("pay.tmb '{}' does not match key.tmb '{}'", pay_tmb, tmb_b64);
+        anyhow::bail!("pay.tmb '{pay_tmb}' does not match key.tmb '{tmb_b64}'");
     }
 
     // Preserve exact input field order - just serialize as-is
@@ -272,7 +269,7 @@ fn cmd_signpay(pay: PayInput, key: KeyInput) -> Result<()> {
     // Output Coz JSON
     let sig_b64 = Base64UrlUnpadded::encode_string(&sig);
     let pay_str = String::from_utf8(pay_bytes).context("pay is not valid UTF-8")?;
-    println!(r#"{{"pay":{},"sig":"{}"}}"#, pay_str, sig_b64);
+    println!(r#"{{"pay":{pay_str},"sig":"{sig_b64}"}}"#);
 
     Ok(())
 }
@@ -312,7 +309,7 @@ fn cmd_verify(coz: CozInput, key: KeyInput) -> Result<()> {
     let valid = coz_rs::verify_json(pay_json, &sig, alg, &pub_bytes)
         .with_context(|| format!("unsupported algorithm: {alg}"))?;
 
-    println!("{}", valid);
+    println!("{valid}");
     Ok(())
 }
 

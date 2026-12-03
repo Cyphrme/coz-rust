@@ -24,8 +24,11 @@ pub(crate) struct Member {
 
 /// Scan a JSON object, refusing duplicate member names at any depth.
 pub(crate) fn members(input: &[u8]) -> Result<Vec<Member>> {
-    // Syntax, UTF-8 and nesting depth are checked by serde_json; the scanner
-    // below relies on that but still returns errors rather than indexing.
+    // serde_json skips string contents without decoding them, so UTF-8 is
+    // checked here (README: non-strict UTF-8 must error). Syntax and nesting
+    // depth are serde_json's; the scanner below relies on that but still
+    // returns errors rather than indexing.
+    std::str::from_utf8(input).map_err(|e| bad(&format!("invalid UTF-8: {e}")))?;
     serde_json::from_slice::<serde::de::IgnoredAny>(input)?;
     let mut s = Scanner { b: input, i: 0 };
     s.ws();

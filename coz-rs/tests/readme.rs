@@ -178,3 +178,15 @@ fn wrapper_conflicts_and_duplicates_refused() {
     );
     assert!(serde_json::from_str::<CozJson>(r#"{"coz":{"sig":"AAAA"}}"#).is_err());
 }
+
+#[test]
+fn canonical_edge_shapes() {
+    assert_eq!(canonical(b" { } ", None).unwrap(), b"{}");
+    assert_eq!(
+        canonical(br#"{ "ka" : [ ] , "b" : { } , "c" : [ { } , [ ] ] }"#, None).unwrap(),
+        br#"{"ka":[],"b":{},"c":[{},[]]}"#
+    );
+    assert!(canonical(b"[1]", None).is_err());
+    assert!(canonical(br#"{"a":1} x"#, None).is_err());
+    assert!(canonical(b"{\"a\":\"\xff\"}", None).is_err());
+}

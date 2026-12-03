@@ -4,12 +4,12 @@
 //! canonical JSON forms, and computing canonical digests.
 
 use digest::Digest;
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::alg::Algorithm;
 use crate::error::Result;
+use crate::raw;
 
 // ============================================================================
 // Constants
@@ -119,37 +119,45 @@ impl AsRef<[u8]> for Czd {
 
 /// Extract the field names (canon) from JSON in order of appearance.
 ///
-/// Only extracts top-level fields, no recursion.
+/// Only extracts top-level fields, no recursion. Duplicate member names, at
+/// any depth, are an error (README, duplicate field names).
 pub fn canon(json: &[u8]) -> Result<Vec<String>> {
-    let map: IndexMap<String, serde_json::Value> = serde_json::from_slice(json)?;
-    Ok(map.keys().cloned().collect())
+    Ok(raw::members(json)?.into_iter().map(|m| m.name).collect())
 }
 
 /// Generate the canonical form of JSON.
 ///
-/// If `fields` is `None`, the input is only compactified.
-/// If `fields` is `Some`, only those fields are included in the specified order.
+/// The README's steps, and only these: omit fields not in canon, order fields
+/// by canon, omit insignificant whitespace. Member values keep their bytes as
+/// received (number spelling, string escapes, nested member order).
+///
+/// If `fields` is `None`, every field is kept in order of appearance. If
+/// `fields` is `Some`, only those fields are included, in the given order;
+/// a name listed twice is emitted once. Duplicate member names in the input,
+/// at any depth, are an error.
 pub fn canonical(input: &[u8], fields: Option<&[&str]>) -> Result<Vec<u8>> {
-    match fields {
-        None => {
-            // Compact the JSON while preserving field order
-            let map: IndexMap<String, serde_json::Value> = serde_json::from_slice(input)?;
-            Ok(serde_json::to_vec(&map)?)
+    let members = raw::members(input)?;
+    let selected: Vec<&raw::Member> = match fields {
+        None => members.iter().collect(),
+        Some(list) => {
+            let mut seen = std::collections::HashSet::new();
+            list.iter()
+                .filter(|f| seen.insert(**f))
+                .filter_map(|f| members.iter().find(|m| m.name == *f))
+                .collect()
         },
-        Some(field_list) => {
-            // Parse into map, extract only specified fields in order
-            let map: IndexMap<String, serde_json::Value> = serde_json::from_slice(input)?;
-
-            let mut result = IndexMap::new();
-            for &field in field_list {
-                if let Some(value) = map.get(field) {
-                    result.insert(field.to_string(), value.clone());
-                }
-            }
-
-            Ok(serde_json::to_vec(&result)?)
-        },
+    };
+    let mut out = vec![b'{'];
+    for (n, m) in selected.into_iter().enumerate() {
+        if n > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&m.key);
+        out.push(b':');
+        out.extend_from_slice(&m.value);
     }
+    out.push(b'}');
+    Ok(out)
 }
 
 /// Compute the canonical hash of JSON.

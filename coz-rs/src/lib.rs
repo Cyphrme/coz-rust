@@ -26,7 +26,9 @@ pub mod error;
 #[cfg(test)]
 mod golden;
 pub mod key;
+mod raw;
 pub mod revoke;
+mod strict;
 
 pub use alg::{Alg, Algorithm, ES256, ES384, ES512, Ed25519, HashAlg};
 // Re-export crypto primitives for downstream crates

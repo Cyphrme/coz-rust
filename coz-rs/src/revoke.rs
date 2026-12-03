@@ -10,15 +10,13 @@ use crate::alg::Algorithm;
 use crate::coz::{Coz, Pay, PayBuilder};
 use crate::error::{Error, Result};
 use crate::key::SigningKey;
+use crate::raw::MAX_SAFE_INTEGER;
 
 /// Maximum allowed payload size for revoke messages (default 2048 bytes).
 ///
 /// This limit prevents denial-of-service attacks via oversized revoke payloads.
 /// Set to 0 to disable the limit.
 pub const RVK_MAX_SIZE: usize = 2048;
-
-/// Maximum safe integer for JavaScript compatibility (2^53 - 1).
-const MAX_SAFE_INTEGER: i64 = 9007199254740991;
 
 /// Create a revoke payload for the given signing key.
 ///

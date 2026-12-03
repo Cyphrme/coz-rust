@@ -1,7 +1,7 @@
 //! A public key is validated where it is built from `(alg, pub)`: the bytes
-//! must be a key of the algorithm (right length, a point on the curve, not a
-//! small-order point), and `verify_json` can never succeed under a key the
-//! construction refuses.
+//! must be a key of the algorithm (right length, a point on the curve), and
+//! `verify_json` can never succeed under a key the construction refuses.
+//! Per Coz issue #16, Ed25519 low-order and non-canonical points are keys.
 
 use coz_rs::{Alg, compute_thumbprint_for_alg, verify_json};
 use proptest::prelude::*;
@@ -28,12 +28,12 @@ fn a_generated_key_is_accepted_and_its_malformed_variants_are_refused() {
         let mut longer = bytes.clone();
         longer.push(0x5a);
         let shorter = bytes[..bytes.len() - 1].to_vec();
-        let zeroed = vec![0u8; bytes.len()];
-        for (what, bad) in [
-            ("one byte more", longer),
-            ("one byte fewer", shorter),
-            ("all zero", zeroed),
-        ] {
+        let mut bad_keys = vec![("one byte more", longer), ("one byte fewer", shorter)];
+        // All-zero is a valid Ed25519 point (y = 0, order 4), not a valid ECDSA one.
+        if alg != "Ed25519" {
+            bad_keys.push(("all zero", vec![0u8; bytes.len()]));
+        }
+        for (what, bad) in bad_keys {
             assert!(
                 compute_thumbprint_for_alg(alg, &bad).is_none(),
                 "{alg}: a key of {what} was accepted"
@@ -82,49 +82,48 @@ fn small_order_points() -> Vec<Vec<u8>> {
 }
 
 #[test]
-
-fn every_small_order_ed25519_point_is_refused() {
+fn every_small_order_ed25519_point_is_accepted() {
     for p in small_order_points() {
         assert!(
-            compute_thumbprint_for_alg("Ed25519", &p).is_none(),
-            "small-order point {p:02x?} accepted"
+            compute_thumbprint_for_alg("Ed25519", &p).is_some(),
+            "small-order point {p:02x?} refused"
         );
     }
 }
 
 #[test]
-
-fn a_non_canonical_ed25519_encoding_is_refused() {
-    // y + p for the canonical y of a real key is not possible for all y, so
-    // use the identity's non-canonical form: y = p + 1 (0xee ff.. 7f).
+fn non_canonical_ed25519_encodings_are_accepted() {
+    // y = p + 1 (0xee ff.. 7f), the identity's non-canonical form.
     let mut nc = vec![0xffu8; 32];
     nc[0] = 0xee;
     nc[31] = 0x7f;
-    assert!(compute_thumbprint_for_alg("Ed25519", &nc).is_none());
-    // High bit (x sign) set on a y whose x is zero is non-canonical.
+    assert!(compute_thumbprint_for_alg("Ed25519", &nc).is_some());
+    // x-sign bit set on a y whose x is zero.
     let mut neg_id = vec![0u8; 32];
     neg_id[0] = 1;
     neg_id[31] = 0x80;
-    assert!(compute_thumbprint_for_alg("Ed25519", &neg_id).is_none());
+    assert!(compute_thumbprint_for_alg("Ed25519", &neg_id).is_some());
 }
 
-/// Under the identity key, R = identity and S = 0 verifies every message
-/// under non-strict Ed25519 verification.
+/// Bytes that decode to no curve point are not an Ed25519 key. y = 2 has no
+/// x on the curve.
 #[test]
+fn an_ed25519_encoding_off_the_curve_is_refused() {
+    let mut y2 = vec![0u8; 32];
+    y2[0] = 2;
+    assert!(compute_thumbprint_for_alg("Ed25519", &y2).is_none());
+}
 
-fn a_signature_no_key_made_does_not_verify_under_a_small_order_key() {
+/// Coz issue #16 accepts low-order A and R: under the identity key,
+/// R = identity and S = 0 verifies every message.
+#[test]
+fn identity_key_with_identity_r_verifies_per_issue_16() {
     let mut sig = vec![0u8; 64];
     sig[0] = 1;
     let mut id = vec![0u8; 32];
     id[0] = 1;
-    for now in 0..64 {
-        let pay = format!(r#"{{"alg":"Ed25519","now":{now}}}"#);
-        assert_ne!(
-            verify_json(pay.as_bytes(), &sig, "Ed25519", &id),
-            Some(true),
-            "forged signature verified"
-        );
-    }
+    let pay = br#"{"alg":"Ed25519","now":1}"#;
+    assert_eq!(verify_json(pay, &sig, "Ed25519", &id), Some(true));
 }
 
 /// Verify cannot succeed for a key construction would refuse.

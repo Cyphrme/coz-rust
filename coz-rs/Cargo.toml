@@ -8,7 +8,7 @@ license       = "BSD-3-Clause"
 name          = "coz-rs"
 repository    = "https://github.com/Cyphrme/coz-rust"
 rust-version  = "1.88"
-version       = "0.5.2"
+version       = "0.6.0"
 
 [dependencies]
 # Serialization
@@ -29,7 +29,9 @@ p384 = { version = "0.14", features = ["ecdsa", "serde"] }
 p521 = { version = "0.14", features = ["ecdsa", "serde"] }
 
 # Ed25519
-ed25519-dalek = { version = "2", features = ["serde", "rand_core"] }
+# ZIP-215 / Coz #16 verification (cofactored, accepts non-canonical and
+# low-order points); also signs, so ed25519-dalek is not needed.
+ed25519-zebra = { version = "5.0.1", default-features = false, features = ["std"] }
 
 [package.metadata.docs.rs]
 all-features = true

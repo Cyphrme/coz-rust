@@ -211,3 +211,31 @@ fn es384_high_s_rejected() {
 fn es512_high_s_rejected() {
     check_high_s(&V_ES512, |s| high_s!(p521, s));
 }
+
+/// Coz issue #16 (ECDSA): R or S at 0 or at or above n is rejected.
+#[test]
+fn es256_r_or_s_at_or_above_n_rejected() {
+    use coz_rs::{ES256, SigningKey};
+    let key = SigningKey::<ES256>::generate();
+    let msg = [7u8; 32];
+    let sig = key.sign(&msg);
+    assert!(key.verifying_key().verify(&msg, &sig));
+    let n: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63,
+        0x25, 0x51,
+    ];
+    let mut r_n = sig.clone();
+    r_n[..32].copy_from_slice(&n);
+    let mut s_n = sig.clone();
+    s_n[32..].copy_from_slice(&n);
+    let mut r_max = sig.clone();
+    r_max[..32].fill(0xff);
+    let mut r_zero = sig.clone();
+    r_zero[..32].fill(0);
+    let mut s_zero = sig;
+    s_zero[32..].fill(0);
+    for bad in [r_n, s_n, r_max, r_zero, s_zero] {
+        assert!(!key.verifying_key().verify(&msg, &bad));
+    }
+}

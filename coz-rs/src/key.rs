@@ -69,7 +69,7 @@ pub mod ops {
     /// Presents a `rand` 0.8 generator as a `rand_core` 0.10 one.
     ///
     /// The ECDSA curve crates take `rand_core` 0.10 generators while the
-    /// public API and `ed25519-dalek` 2 use `rand_core` 0.6; this keeps the
+    /// public API and Ed25519 key generation use `rand_core` 0.6; this keeps the
     /// public RNG bounds stable.
     struct CurveRng<'a, R>(&'a mut R);
 
@@ -296,37 +296,37 @@ pub mod ops {
     }
 
     // Ed25519
+    //
+    // Verification follows Coz issue #16: `[8]R = [8]([s]B - [k]A)`, reject
+    // `S >= L`, accept non-canonical encodings and low-order `A` and `R`
+    // (ZIP-215, as implemented by `ed25519-zebra`).
     impl KeyOps for Ed25519 {
-        type SigningKeyInner = ed25519_dalek::SigningKey;
-        type VerifyingKeyInner = ed25519_dalek::VerifyingKey;
+        type SigningKeyInner = ed25519_zebra::SigningKey;
+        type VerifyingKeyInner = ed25519_zebra::VerificationKey;
 
         fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            ed25519_dalek::SigningKey::generate(rng)
+            // Fill the seed from our rand_core 0.6 rng; ed25519-zebra's own
+            // constructor takes a different rand_core major version.
+            let mut seed = [0u8; 32];
+            rng.fill_bytes(&mut seed);
+            ed25519_zebra::SigningKey::from(seed)
         }
 
         fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
-            sk.verifying_key()
+            sk.verification_key()
         }
 
         fn verifying_key_from_bytes(bytes: &[u8]) -> Option<Self::VerifyingKeyInner> {
-            let bytes: [u8; 32] = bytes.try_into().ok()?;
-            let vk = ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?;
-            // from_bytes accepts non-canonical encodings; the re-encoding
-            // must round-trip. Small-order points (identity included) make
-            // forged signatures verify, so they are not keys.
-            if vk.as_bytes() != &bytes || vk.is_weak() {
-                return None;
-            }
-            Some(vk)
+            // Only bytes that do not decode to a curve point are refused.
+            ed25519_zebra::VerificationKey::try_from(bytes).ok()
         }
 
         fn signing_key_from_bytes(bytes: &[u8]) -> Option<Self::SigningKeyInner> {
-            let bytes: [u8; 32] = bytes.try_into().ok()?;
-            Some(ed25519_dalek::SigningKey::from_bytes(&bytes))
+            ed25519_zebra::SigningKey::try_from(bytes).ok()
         }
 
         fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8> {
-            vk.as_bytes().to_vec()
+            vk.as_ref().to_vec()
         }
 
         fn private_key_bytes(sk: &Self::SigningKeyInner) -> Vec<u8> {
@@ -334,16 +334,14 @@ pub mod ops {
         }
 
         fn sign(sk: &Self::SigningKeyInner, msg: &[u8]) -> Vec<u8> {
-            use ed25519_dalek::Signer;
-            let sig = sk.sign(msg);
-            sig.to_bytes().to_vec()
+            sk.sign(msg).to_bytes().to_vec()
         }
 
         fn verify(vk: &Self::VerifyingKeyInner, msg: &[u8], sig: &[u8]) -> bool {
-            let Ok(sig) = ed25519_dalek::Signature::from_slice(sig) else {
+            let Ok(sig) = ed25519_zebra::Signature::from_slice(sig) else {
                 return false;
             };
-            vk.verify_strict(msg, &sig).is_ok()
+            vk.verify(&sig, msg).is_ok()
         }
     }
 }
@@ -505,9 +503,10 @@ fn compute_thumbprint<A: Algorithm>(pub_bytes: &[u8]) -> Thumbprint {
 ///
 /// This is useful when you have parsed key JSON and need to compute
 /// or verify the thumbprint. Returns `None` for unknown algorithms and for
-/// public key bytes that are not a key of the algorithm (wrong length, not a
-/// point on the curve, or a small-order or non-canonical Ed25519 point), so
-/// no key that `verify_json` would refuse gets a thumbprint.
+/// public key bytes that are not a key of the algorithm (wrong length, or not a
+/// point on the curve), so no key that `verify_json` would refuse gets a
+/// thumbprint. Per Coz issue #16, low-order and non-canonical Ed25519 points
+/// are keys.
 ///
 /// # Example
 ///

@@ -1,5 +1,24 @@
 # Changelog
 
+## coz-rs 0.6.0
+
+- Behaviour: Ed25519 verification follows Coz issue #16 (spec author's
+  ruling): `[8]R = [8]([s]B - [k]A)`, reject `S >= L`, accept non-canonical
+  point encodings and low-order points (low-order `A`, low-order `R`,
+  `S = 0`). This is ZIP-215 verification, provided by `ed25519-zebra` 5.
+  0.5.1's refusal of small-order and non-canonical Ed25519 keys is removed;
+  `compute_thumbprint_for_alg` refuses an Ed25519 key only when the bytes
+  decode to no curve point. Signatures and public keys that 0.5.x produced
+  are unchanged.
+- Breaking: Ed25519 moves from `ed25519-dalek` to `ed25519-zebra`, so the
+  associated types of `key::ops::KeyOps` for `Ed25519` change.
+- ECDSA keeps issue #16's rules, now pinned by tests: off-curve public keys
+  are refused, low-S is required, and R or S at 0 or at or above n is
+  rejected.
+- Note: with low-order keys accepted, anyone can produce a signature that
+  verifies under such a key for chosen messages. A relying party that must
+  exclude them has to do so by key policy; the library no longer does.
+
 ## coz-rs 0.5.2
 
 - Fix: canonical form follows the README's three steps and no more (omit

@@ -1,5 +1,25 @@
 # Changelog
 
+## coz-rs 0.5.2
+
+- Fix: canonical form follows the README's three steps and no more (omit
+  fields not in canon, order by canon, omit insignificant whitespace). Member
+  values keep their bytes as received: number spelling (`1e2`, `2.50`), string
+  escapes (`\/`, `\u00e9`) and nested member order. Before, values were
+  reparsed and reserialized, so cozies signed by other implementations with
+  such values failed `verify_json`.
+- Fix: duplicate member names are an error at any depth in `canon`,
+  `canonical`, `verify_json`, `sign_json`, `Pay` and `CozJson` parsing.
+  Invalid UTF-8 in the digest input is an error.
+- Fix: `now` and `rvk` must be integers from 0 to 2^53-1. `Pay` parsing,
+  `Coz::sign` and the raw `verify_json`/`sign_json` paths refuse values
+  outside that range, non-integers and negatives.
+- `CozJson` accepts the wrapped form `{"coz":{"pay":..,"sig":..}}`.
+- Not changed: algorithm set (ES224, ES256k, Ed448 and Ed25519ph are still
+  unsupported), public key point validation, and Ed25519 strictness.
+- Known limit: `CozJson.pay` is a parsed `Value`; verify from raw pay bytes
+  with `verify_json` to keep value bytes exact.
+
 ## coz-rs 0.5.1
 
 - Security: a public key must be a key of its algorithm wherever one is built

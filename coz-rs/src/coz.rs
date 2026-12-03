@@ -3,14 +3,17 @@
 //! This module provides [`Pay`] (payload), [`PayBuilder`] for ergonomic
 //! construction, and [`Coz`] for signed messages.
 
+use base64ct::{Base64UrlUnpadded, Encoding};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::alg::Algorithm;
 use crate::canon::{Cad, Czd, canonical_hash};
 use crate::error::Result;
 use crate::key::{SigningKey, Thumbprint, VerifyingKey};
+use crate::raw;
+use crate::strict::StrictMap;
 
 // ============================================================================
 // Pay - Payload
@@ -20,7 +23,7 @@ use crate::key::{SigningKey, Thumbprint, VerifyingKey};
 ///
 /// Contains the standard fields (`alg`, `now`, `tmb`, `typ`) plus optional
 /// message (`msg`) and digest (`dig`) fields.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Pay {
     /// Algorithm name (e.g., "ES256").
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,7 +47,6 @@ pub struct Pay {
 
     /// Digest of external content.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(default)]
     #[serde(with = "option_b64")]
     pub dig: Option<Vec<u8>>,
 
@@ -60,7 +62,7 @@ pub struct Pay {
 /// Helper for optional b64 fields.
 mod option_b64 {
     use base64ct::{Base64UrlUnpadded, Encoding};
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::Serializer;
 
     pub fn serialize<S: Serializer>(
         opt: &Option<Vec<u8>>,
@@ -71,17 +73,51 @@ mod option_b64 {
             None => serializer.serialize_none(),
         }
     }
+}
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<u8>>, D::Error> {
-        let opt: Option<String> = Option::deserialize(deserializer)?;
-        match opt {
-            Some(s) => Base64UrlUnpadded::decode_vec(&s)
-                .map(Some)
-                .map_err(serde::de::Error::custom),
-            None => Ok(None),
+impl<'de> Deserialize<'de> for Pay {
+    /// Refuses duplicate members at any depth and `now`/`rvk` outside
+    /// 0..=2^53-1 or not an integer (README).
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        let StrictMap(mut m) = StrictMap::deserialize(deserializer)?;
+
+        fn take<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+            m: &mut IndexMap<String, Value>,
+            name: &str,
+        ) -> std::result::Result<Option<T>, E> {
+            match m.shift_remove(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => serde_json::from_value(v)
+                    .map(Some)
+                    .map_err(|e| E::custom(format!("field `{name}`: {e}"))),
+            }
         }
+        fn time<E: serde::de::Error>(
+            m: &mut IndexMap<String, Value>,
+            name: &str,
+        ) -> std::result::Result<Option<i64>, E> {
+            let Some(n) = take::<i64, E>(m, name)? else {
+                return Ok(None);
+            };
+            raw::check_time(name, n.to_string().as_bytes()).map_err(E::custom)?;
+            Ok(Some(n))
+        }
+
+        let dig = take::<String, D::Error>(&mut m, "dig")?
+            .map(|s| Base64UrlUnpadded::decode_vec(&s).map_err(D::Error::custom))
+            .transpose()?;
+        Ok(Pay {
+            alg: take(&mut m, "alg")?,
+            now: time(&mut m, "now")?,
+            tmb: take(&mut m, "tmb")?,
+            typ: take(&mut m, "typ")?,
+            msg: take(&mut m, "msg")?,
+            dig,
+            rvk: time(&mut m, "rvk")?,
+            extra: m,
+        })
     }
 }
 
@@ -220,6 +256,11 @@ where
 {
     /// Sign a payload and create a Coz message.
     pub fn sign(pay: Pay, key: &SigningKey<A>) -> Result<Self> {
+        for (name, v) in [("now", pay.now), ("rvk", pay.rvk)] {
+            if let Some(v) = v {
+                raw::check_time(name, v.to_string().as_bytes())?;
+            }
+        }
         // Serialize pay to JSON
         let pay_json = serde_json::to_vec(&pay)?;
 
@@ -289,13 +330,47 @@ where
 /// let sig_bytes = coz.sig();
 /// let pay_value = coz.pay();
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CozJson {
     /// The payload as a raw JSON value.
     pub pay: Value,
     /// The signature bytes (base64url-encoded in JSON).
     #[serde(with = "crate::b64")]
     pub sig: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for CozJson {
+    /// Accepts the plain form `{"pay":..,"sig":..}` and the wrapped form
+    /// `{"coz":{"pay":..,"sig":..}}` (README, "Coz object"), refusing
+    /// duplicate members at any depth.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        let StrictMap(mut top) = StrictMap::deserialize(deserializer)?;
+        let mut m = match top.shift_remove("coz") {
+            None => top,
+            Some(Value::Object(inner)) => {
+                if top.contains_key("pay") || top.contains_key("sig") {
+                    return Err(D::Error::custom(
+                        "`coz` wrapper beside top-level `pay` or `sig`",
+                    ));
+                }
+                inner.into_iter().collect::<IndexMap<_, _>>()
+            },
+            Some(_) => return Err(D::Error::custom("`coz` must be an object")),
+        };
+        let pay = m
+            .shift_remove("pay")
+            .ok_or_else(|| D::Error::missing_field("pay"))?;
+        let sig = match m.shift_remove("sig") {
+            Some(Value::String(s)) => {
+                Base64UrlUnpadded::decode_vec(&s).map_err(D::Error::custom)?
+            },
+            Some(_) => return Err(D::Error::custom("`sig` must be a string")),
+            None => return Err(D::Error::missing_field("sig")),
+        };
+        Ok(CozJson { pay, sig })
+    }
 }
 
 impl<A: Algorithm + crate::key::ops::KeyOps> Serialize for Coz<A> {
@@ -350,7 +425,7 @@ where
     A: Algorithm + crate::key::ops::KeyOps,
 {
     // Compute canonical hash of pay
-    let Ok(cad) = canonical_hash::<A>(pay_json, None) else {
+    let Ok(cad) = checked_cad::<A>(pay_json) else {
         return false;
     };
 
@@ -360,6 +435,12 @@ where
     };
 
     vk.verify(cad.as_bytes(), sig)
+}
+
+/// Canonical digest of a raw pay, after the README's `now`/`rvk` range rule.
+fn checked_cad<A: Algorithm>(pay_json: &[u8]) -> Result<Cad> {
+    raw::check_pay_times(&raw::members(pay_json)?)?;
+    canonical_hash::<A>(pay_json, None)
 }
 
 fn create_verifying_key<A>(pub_bytes: &[u8]) -> Option<VerifyingKey<A>>
@@ -406,7 +487,7 @@ where
     A: Algorithm + crate::key::ops::KeyOps,
 {
     // Compute canonical hash of pay
-    let cad = canonical_hash::<A>(pay_json, None).ok()?;
+    let cad = checked_cad::<A>(pay_json).ok()?;
 
     // Create signing key from private bytes and sign
     let sk = crate::key::signing_key_from_bytes::<A>(prv_bytes)?;

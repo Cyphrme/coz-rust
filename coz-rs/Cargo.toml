@@ -33,3 +33,6 @@ ed25519-dalek = { version = "2", features = ["serde", "rand_core"] }
 
 [package.metadata.docs.rs]
 all-features = true
+
+[dev-dependencies]
+proptest = "1"

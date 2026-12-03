@@ -2,7 +2,7 @@
 //! `now`/`rvk` range, and the wrapped coz form.
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use coz_rs::{CozJson, Pay, canonical, czd_for_alg, canonical_hash_for_alg, verify_json};
+use coz_rs::{CozJson, Pay, canonical, canonical_hash_for_alg, czd_for_alg, verify_json};
 use serde_json::Value;
 
 /// Go-signed cozies; each signature is over the README canonical form
@@ -26,10 +26,18 @@ fn go_signed_vectors_verify_with_readme_digests() {
         let raw = unhex(&s("raw_hex"));
         let sig = Base64UrlUnpadded::decode_vec(&s("sig")).unwrap();
         let pubk = Base64UrlUnpadded::decode_vec(&s("pub")).unwrap();
-        assert_eq!(verify_json(&raw, &sig, &alg, &pubk), Some(true), "{id}: verify");
+        assert_eq!(
+            verify_json(&raw, &sig, &alg, &pubk),
+            Some(true),
+            "{id}: verify"
+        );
         let cad = canonical_hash_for_alg(&raw, &alg, None).unwrap_or_else(|| panic!("{id}: cad"));
         assert_eq!(cad.to_b64(), s("cad"), "{id}: cad");
-        assert_eq!(czd_for_alg(&cad, &sig, &alg).unwrap().to_b64(), s("czd"), "{id}: czd");
+        assert_eq!(
+            czd_for_alg(&cad, &sig, &alg).unwrap().to_b64(),
+            s("czd"),
+            "{id}: czd"
+        );
         n += 1;
     }
     assert_eq!(n, 33);
@@ -37,10 +45,10 @@ fn go_signed_vectors_verify_with_readme_digests() {
 
 #[test]
 fn canonical_keeps_value_bytes() {
-    let input = br#"{ "n" : 1e2 , "m" : "<\/é" , "o" : { "z" : 2.50 , "a" : [ 1 , 2 ] } }"#;
+    let input = br#"{ "n" : 1e2 , "m" : "<\/\u00e9" , "o" : { "z" : 2.50 , "a" : [ 1 , 2 ] } }"#;
     assert_eq!(
         canonical(input, None).unwrap(),
-        br#"{"n":1e2,"m":"<\/é","o":{"z":2.50,"a":[1,2]}}"#
+        br#"{"n":1e2,"m":"<\/\u00e9","o":{"z":2.50,"a":[1,2]}}"#
     );
     assert_eq!(
         canonical(input, Some(&["o", "n", "absent"])).unwrap(),
@@ -59,16 +67,36 @@ fn duplicates_refused_at_any_depth() {
     assert!(serde_json::from_str::<Pay>(r#"{"alg":"ES256","x":1,"x":2}"#).is_err());
     assert!(serde_json::from_str::<Pay>(r#"{"alg":"ES256","o":{"a":1,"a":2}}"#).is_err());
     assert!(serde_json::from_str::<Pay>(r#"{"msg":"a","msg":"b"}"#).is_err());
-    assert!(serde_json::from_str::<CozJson>(r#"{"pay":{"a":1},"pay":{"a":1},"sig":"AAAA"}"#).is_err());
-    assert!(serde_json::from_str::<CozJson>(r#"{"pay":{"a":{"b":1,"b":1}},"sig":"AAAA"}"#).is_err());
+    assert!(
+        serde_json::from_str::<CozJson>(r#"{"pay":{"a":1},"pay":{"a":1},"sig":"AAAA"}"#).is_err()
+    );
+    assert!(
+        serde_json::from_str::<CozJson>(r#"{"pay":{"a":{"b":1,"b":1}},"sig":"AAAA"}"#).is_err()
+    );
+}
+
+/// Sign `signed_over` for real, then verify `presented`: a refusal must come
+/// from the README rule, not from a bad signature.
+fn verify_presented(signed_over: &[u8], presented: &[u8]) -> Option<bool> {
+    use coz_rs::{ES256, SigningKey, canonical_hash};
+    let key = SigningKey::<ES256>::generate();
+    let cad = canonical_hash::<ES256>(signed_over, None).unwrap();
+    let sig = key.sign(cad.as_bytes());
+    verify_json(
+        presented,
+        &sig,
+        "ES256",
+        key.verifying_key().public_key_bytes(),
+    )
 }
 
 #[test]
 fn verify_refuses_duplicate_pay() {
-    let raw = br#"{"alg":"ES256","msg":"a","msg":"b"}"#;
-    let pubk = [0u8; 64];
-    assert_eq!(verify_json(raw, &[0u8; 64], "ES256", &pubk), Some(false));
-    assert!(canonical_hash_for_alg(raw, "ES256", None).is_none());
+    let good = br#"{"alg":"ES256","msg":"b"}"#;
+    assert_eq!(verify_presented(good, good), Some(true));
+    let dup = br#"{"alg":"ES256","msg":"a","msg":"b"}"#;
+    assert_eq!(verify_presented(good, dup), Some(false));
+    assert!(canonical_hash_for_alg(dup, "ES256", None).is_none());
 }
 
 #[test]
@@ -81,20 +109,29 @@ fn now_rvk_range() {
     assert!(p(r#"{"now":1e2}"#).is_err());
     assert!(p(r#"{"now":1.5}"#).is_err());
     assert!(p(r#"{"now":"1"}"#).is_err());
-    assert_eq!(p(r#"{"now":9007199254740991}"#).unwrap().now, Some(9007199254740991));
+    assert_eq!(
+        p(r#"{"now":9007199254740991}"#).unwrap().now,
+        Some(9007199254740991)
+    );
     assert_eq!(p(r#"{"now":0}"#).unwrap().now, Some(0));
 }
 
 #[test]
 fn raw_verify_refuses_out_of_range_times() {
-    let pubk = [0u8; 64];
+    let ok = br#"{"alg":"ES256","now":1,"rvk":9007199254740991}"#;
+    assert_eq!(verify_presented(ok, ok), Some(true));
     for raw in [
         &br#"{"alg":"ES256","now":-1}"#[..],
         br#"{"alg":"ES256","now":9007199254740992}"#,
         br#"{"alg":"ES256","rvk":9007199254740992}"#,
         br#"{"alg":"ES256","rvk":1e2}"#,
     ] {
-        assert_eq!(verify_json(raw, &[0u8; 64], "ES256", &pubk), Some(false));
+        assert_eq!(
+            verify_presented(raw, raw),
+            Some(false),
+            "{}",
+            String::from_utf8_lossy(raw)
+        );
     }
 }
 
@@ -132,8 +169,12 @@ fn wrapped_coz_form_parses() {
 
 #[test]
 fn wrapper_conflicts_and_duplicates_refused() {
-    assert!(serde_json::from_str::<CozJson>(r#"{"coz":{"pay":{},"sig":"AAAA"},"sig":"AAAA"}"#).is_err());
+    assert!(
+        serde_json::from_str::<CozJson>(r#"{"coz":{"pay":{},"sig":"AAAA"},"sig":"AAAA"}"#).is_err()
+    );
     assert!(serde_json::from_str::<CozJson>(r#"{"coz":{"pay":{}},"coz":{"pay":{}}}"#).is_err());
-    assert!(serde_json::from_str::<CozJson>(r#"{"coz":{"pay":{},"pay":{},"sig":"AAAA"}}"#).is_err());
+    assert!(
+        serde_json::from_str::<CozJson>(r#"{"coz":{"pay":{},"pay":{},"sig":"AAAA"}}"#).is_err()
+    );
     assert!(serde_json::from_str::<CozJson>(r#"{"coz":{"sig":"AAAA"}}"#).is_err());
 }

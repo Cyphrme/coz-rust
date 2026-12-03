@@ -279,7 +279,14 @@ pub mod ops {
 
         fn verifying_key_from_bytes(bytes: &[u8]) -> Option<Self::VerifyingKeyInner> {
             let bytes: [u8; 32] = bytes.try_into().ok()?;
-            ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()
+            let vk = ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?;
+            // from_bytes accepts non-canonical encodings; the re-encoding
+            // must round-trip. Small-order points (identity included) make
+            // forged signatures verify, so they are not keys.
+            if vk.as_bytes() != &bytes || vk.is_weak() {
+                return None;
+            }
+            Some(vk)
         }
 
         fn signing_key_from_bytes(bytes: &[u8]) -> Option<Self::SigningKeyInner> {
@@ -302,11 +309,10 @@ pub mod ops {
         }
 
         fn verify(vk: &Self::VerifyingKeyInner, msg: &[u8], sig: &[u8]) -> bool {
-            use ed25519_dalek::Verifier;
             let Ok(sig) = ed25519_dalek::Signature::from_slice(sig) else {
                 return false;
             };
-            vk.verify(msg, &sig).is_ok()
+            vk.verify_strict(msg, &sig).is_ok()
         }
     }
 }
@@ -467,7 +473,10 @@ fn compute_thumbprint<A: Algorithm>(pub_bytes: &[u8]) -> Thumbprint {
 /// Compute a thumbprint from an algorithm name and public key bytes.
 ///
 /// This is useful when you have parsed key JSON and need to compute
-/// or verify the thumbprint. Returns `None` for unknown algorithms.
+/// or verify the thumbprint. Returns `None` for unknown algorithms and for
+/// public key bytes that are not a key of the algorithm (wrong length, not a
+/// point on the curve, or a small-order or non-canonical Ed25519 point), so
+/// no key that `verify_json` would refuse gets a thumbprint.
 ///
 /// # Example
 ///
@@ -476,12 +485,19 @@ fn compute_thumbprint<A: Algorithm>(pub_bytes: &[u8]) -> Thumbprint {
 /// ```
 pub fn compute_thumbprint_for_alg(alg: &str, pub_bytes: &[u8]) -> Option<Thumbprint> {
     match alg {
-        "ES256" => Some(compute_thumbprint::<ES256>(pub_bytes)),
-        "ES384" => Some(compute_thumbprint::<ES384>(pub_bytes)),
-        "ES512" => Some(compute_thumbprint::<ES512>(pub_bytes)),
-        "Ed25519" => Some(compute_thumbprint::<Ed25519>(pub_bytes)),
+        "ES256" => thumbprint_of_valid::<ES256>(pub_bytes),
+        "ES384" => thumbprint_of_valid::<ES384>(pub_bytes),
+        "ES512" => thumbprint_of_valid::<ES512>(pub_bytes),
+        "Ed25519" => thumbprint_of_valid::<Ed25519>(pub_bytes),
         _ => None,
     }
+}
+
+fn thumbprint_of_valid<A>(pub_bytes: &[u8]) -> Option<Thumbprint>
+where
+    A: Algorithm + KeyOps,
+{
+    verifying_key_from_bytes::<A>(pub_bytes).map(|vk| vk.thumbprint().clone())
 }
 
 /// Create a verifying key from raw public key bytes.

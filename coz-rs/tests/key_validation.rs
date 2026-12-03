@@ -17,7 +17,7 @@ fn generated(alg: &str) -> Vec<u8> {
 
 /// Accepts first, so the refusals cannot pass because every key is refused.
 #[test]
-#[ignore = "RED(public-key-validation): compute_thumbprint_for_alg hashes any bytes"]
+
 fn a_generated_key_is_accepted_and_its_malformed_variants_are_refused() {
     for alg in ALGS {
         let bytes = generated(alg);
@@ -46,7 +46,6 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
     #[test]
-    #[ignore = "RED(public-key-validation): right-length bytes off the curve get a thumbprint"]
     fn a_right_length_key_off_the_curve_is_refused(
         alg in prop::sample::select(vec!["ES256", "ES384", "ES512"]),
         at in any::<prop::sample::Index>(),
@@ -83,7 +82,7 @@ fn small_order_points() -> Vec<Vec<u8>> {
 }
 
 #[test]
-#[ignore = "RED(public-key-validation): small-order Ed25519 keys are accepted"]
+
 fn every_small_order_ed25519_point_is_refused() {
     for p in small_order_points() {
         assert!(
@@ -94,7 +93,7 @@ fn every_small_order_ed25519_point_is_refused() {
 }
 
 #[test]
-#[ignore = "RED(public-key-validation): non-canonical Ed25519 encodings are accepted"]
+
 fn a_non_canonical_ed25519_encoding_is_refused() {
     // y + p for the canonical y of a real key is not possible for all y, so
     // use the identity's non-canonical form: y = p + 1 (0xee ff.. 7f).
@@ -112,7 +111,7 @@ fn a_non_canonical_ed25519_encoding_is_refused() {
 /// Under the identity key, R = identity and S = 0 verifies every message
 /// under non-strict Ed25519 verification.
 #[test]
-#[ignore = "RED(forged-signature-verifies): verify_json accepts a forgery under a small-order key"]
+
 fn a_signature_no_key_made_does_not_verify_under_a_small_order_key() {
     let mut sig = vec![0u8; 64];
     sig[0] = 1;

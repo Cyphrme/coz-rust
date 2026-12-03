@@ -94,7 +94,7 @@ impl Czd {
 
         let cad_b64 = cad.to_b64();
         let sig_b64 = Base64UrlUnpadded::encode_string(sig);
-        let canonical = format!(r#"{{"cad":"{}","sig":"{}"}}"#, cad_b64, sig_b64);
+        let canonical = format!(r#"{{"cad":"{cad_b64}","sig":"{sig_b64}"}}"#);
 
         let hash = <A::Hasher>::digest(canonical.as_bytes());
         Self::from_bytes(hash.to_vec())

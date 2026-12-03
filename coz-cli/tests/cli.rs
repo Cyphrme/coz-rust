@@ -82,7 +82,7 @@ fn signpay_and_verify_roundtrip() {
     let tmb = key_json["tmb"].as_str().unwrap();
 
     // Sign a payload with required alg and tmb
-    let pay = format!(r#"{{"alg":"{}","msg":"Hello, Coz!","tmb":"{}"}}"#, alg, tmb);
+    let pay = format!(r#"{{"alg":"{alg}","msg":"Hello, Coz!","tmb":"{tmb}"}}"#);
     let msg_output = coz().args(["signpay", &pay, &key]).output().unwrap();
     let msg = String::from_utf8(msg_output.stdout)
         .unwrap()
@@ -118,7 +118,7 @@ fn verify_wrong_key_fails() {
     let tmb = key1_json["tmb"].as_str().unwrap();
 
     // Sign with key1
-    let pay = format!(r#"{{"alg":"{}","msg":"test","tmb":"{}"}}"#, alg, tmb);
+    let pay = format!(r#"{{"alg":"{alg}","msg":"test","tmb":"{tmb}"}}"#);
     let msg_output = coz().args(["signpay", &pay, &key1]).output().unwrap();
     let msg = String::from_utf8(msg_output.stdout)
         .unwrap()
@@ -149,7 +149,7 @@ fn sign_resigns_with_same_key() {
     let tmb = key_json["tmb"].as_str().unwrap();
 
     // Sign with key
-    let pay = format!(r#"{{"alg":"{}","msg":"test","tmb":"{}"}}"#, alg, tmb);
+    let pay = format!(r#"{{"alg":"{alg}","msg":"test","tmb":"{tmb}"}}"#);
     let msg1_output = coz().args(["signpay", &pay, &key]).output().unwrap();
     let msg1 = String::from_utf8(msg1_output.stdout)
         .unwrap()
@@ -186,7 +186,7 @@ fn meta_computes_digests() {
     let alg = key_json["alg"].as_str().unwrap();
     let tmb = key_json["tmb"].as_str().unwrap();
 
-    let pay = format!(r#"{{"alg":"{}","msg":"test","tmb":"{}"}}"#, alg, tmb);
+    let pay = format!(r#"{{"alg":"{alg}","msg":"test","tmb":"{tmb}"}}"#);
     let msg_output = coz().args(["signpay", &pay, &key]).output().unwrap();
     let msg = String::from_utf8(msg_output.stdout)
         .unwrap()
@@ -264,7 +264,7 @@ fn all_algorithms_roundtrip() {
         let tmb = key_json["tmb"].as_str().unwrap();
 
         // Sign with properly-formed pay
-        let pay = format!(r#"{{"alg":"{}","msg":"test","tmb":"{}"}}"#, alg, tmb);
+        let pay = format!(r#"{{"alg":"{alg}","msg":"test","tmb":"{tmb}"}}"#);
         let msg_output = coz().args(["signpay", &pay, &key]).output().unwrap();
         let msg = String::from_utf8(msg_output.stdout)
             .unwrap()

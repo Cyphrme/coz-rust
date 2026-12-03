@@ -44,7 +44,7 @@ mod tests {
     #[test]
     fn golden_thumbprint_computation() {
         // Thumbprint = SHA-256({"alg":"ES256","pub":"..."})
-        let canonical_key = format!(r#"{{"alg":"ES256","pub":"{}"}}"#, GOLDEN_PUB);
+        let canonical_key = format!(r#"{{"alg":"ES256","pub":"{GOLDEN_PUB}"}}"#);
         let hash = Sha256::digest(canonical_key.as_bytes());
         let tmb_b64 = Base64UrlUnpadded::encode_string(&hash);
 
@@ -81,7 +81,7 @@ mod tests {
     #[test]
     fn golden_czd_computation() {
         // czd = SHA-256({"cad":"...","sig":"..."})
-        let czd_input = format!(r#"{{"cad":"{}","sig":"{}"}}"#, GOLDEN_CAD, GOLDEN_SIG);
+        let czd_input = format!(r#"{{"cad":"{GOLDEN_CAD}","sig":"{GOLDEN_SIG}"}}"#);
         let hash = Sha256::digest(czd_input.as_bytes());
         let czd_b64 = Base64UrlUnpadded::encode_string(&hash);
 

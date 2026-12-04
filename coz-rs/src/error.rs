@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// The main error type for Coz operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// Base64 decoding failed.
     #[error("invalid base64: {0}")]

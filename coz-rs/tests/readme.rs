@@ -190,3 +190,28 @@ fn canonical_edge_shapes() {
     assert!(canonical(br#"{"a":1} x"#, None).is_err());
     assert!(canonical(b"{\"a\":\"\xff\"}", None).is_err());
 }
+
+#[test]
+fn duplicate_member_is_a_typed_error() {
+    use coz_rs::{Error, canon, check_unique_members};
+
+    let dup = |r: coz_rs::Result<()>, name: &str| {
+        assert!(
+            matches!(&r, Err(Error::DuplicateMember(n)) if n == name),
+            "expected DuplicateMember({name}), got {r:?}"
+        );
+    };
+    dup(check_unique_members(br#"{"a":1,"a":2}"#), "a");
+    dup(check_unique_members(br#"{"o":{"b":1,"b":2}}"#), "b");
+    dup(check_unique_members(br#"{"a":[{"c":1,"c":2}]}"#), "c");
+    // An escaped spelling of the same name is the same name.
+    dup(check_unique_members(br#"{"a":1,"a":2}"#), "a");
+    dup(canon(br#"{"a":1,"a":2}"#).map(drop), "a");
+    dup(canonical(br#"{"a":1,"a":2}"#, None).map(drop), "a");
+    assert!(check_unique_members(br#"{"a":{"a":1}}"#).is_ok());
+    // Not JSON is not a duplicate.
+    assert!(!matches!(
+        check_unique_members(b"{"),
+        Err(Error::DuplicateMember(_))
+    ));
+}

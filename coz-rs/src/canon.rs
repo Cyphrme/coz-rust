@@ -117,10 +117,26 @@ impl AsRef<[u8]> for Czd {
 // Canon functions
 // ============================================================================
 
+/// Check that a JSON object repeats no member name at any depth, by the
+/// decoded name (`"a"` and `"\u0061"` are one name).
+///
+/// This is the scan `canon`, `canonical` and `canonical_hash` apply, exposed
+/// so a caller that must classify the refusal gets it typed.
+///
+/// # Errors
+///
+/// - [`Error::DuplicateMember`]: a member name repeats within one object
+/// - [`Error::Canonicalization`] or [`Error::Json`]: `json` is not a JSON
+///   object
+pub fn check_unique_members(json: &[u8]) -> Result<()> {
+    raw::members(json).map(drop)
+}
+
 /// Extract the field names (canon) from JSON in order of appearance.
 ///
 /// Only extracts top-level fields, no recursion. Duplicate member names, at
-/// any depth, are an error (README, duplicate field names).
+/// any depth, are an [`Error::DuplicateMember`] (README, duplicate field
+/// names).
 pub fn canon(json: &[u8]) -> Result<Vec<String>> {
     Ok(raw::members(json)?.into_iter().map(|m| m.name).collect())
 }
@@ -134,7 +150,7 @@ pub fn canon(json: &[u8]) -> Result<Vec<String>> {
 /// If `fields` is `None`, every field is kept in order of appearance. If
 /// `fields` is `Some`, only those fields are included, in the given order;
 /// a name listed twice is emitted once. Duplicate member names in the input,
-/// at any depth, are an error.
+/// at any depth, are an [`Error::DuplicateMember`].
 pub fn canonical(input: &[u8], fields: Option<&[&str]>) -> Result<Vec<u8>> {
     let members = raw::members(input)?;
     let selected: Vec<&raw::Member> = match fields {

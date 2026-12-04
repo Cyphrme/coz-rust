@@ -127,7 +127,7 @@ impl Scanner<'_> {
             // Decode escapes so `"a"` and `"a"` count as the same name.
             let name: String = serde_json::from_slice(&key_raw)?;
             if !seen.insert(name.clone()) {
-                return Err(bad(&format!("duplicate member `{name}`")));
+                return Err(Error::DuplicateMember(name));
             }
             self.ws();
             self.expect(b':')?;

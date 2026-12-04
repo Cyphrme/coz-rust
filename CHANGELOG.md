@@ -1,5 +1,17 @@
 # Changelog
 
+## coz-rs 0.6.1
+
+- Add: `check_unique_members`, the duplicate-member scan `canon` and
+  `canonical` already apply, public so a caller gets the refusal typed.
+- Change: a repeated member name in `canon`, `canonical`, `canonical_hash`
+  and `check_unique_members` is now `Error::DuplicateMember(name)` rather
+  than a `Canonicalization` string, a new `Error` variant. `verify_json`
+  still returns only `Some(false)` for such a pay; call
+  `check_unique_members` first to tell a duplicate from a bad signature.
+  The serde `Deserialize` impls of `Pay` and `CozJson` still report it as
+  `Error::Json`, since serde errors cannot carry a typed variant.
+
 ## coz-rs 0.6.0
 
 - Behaviour: Ed25519 verification follows Coz issue #16 (spec author's

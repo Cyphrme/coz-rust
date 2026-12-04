@@ -60,6 +60,11 @@ pub enum Error {
     #[error("missing required field: {0}")]
     MissingField(&'static str),
 
+    /// A JSON object repeats a member name (README: duplicate fields must
+    /// result in an error). Carries the decoded name.
+    #[error("duplicate member `{0}`")]
+    DuplicateMember(String),
+
     /// Canonicalization failed.
     #[error("canonicalization error: {0}")]
     Canonicalization(String),

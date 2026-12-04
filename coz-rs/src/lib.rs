@@ -35,7 +35,7 @@ pub use alg::{Alg, Algorithm, ES256, ES384, ES512, Ed25519, HashAlg};
 pub use base64ct;
 pub use canon::{
     CZD_CANON, Cad, Czd, KEY_CANON, canon, canonical, canonical_hash, canonical_hash_for_alg,
-    czd_for_alg,
+    check_unique_members, czd_for_alg,
 };
 pub use coz::{Coz, CozJson, Pay, PayBuilder, sign_json, verify_json};
 pub use error::{Error, Result};

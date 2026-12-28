@@ -21,6 +21,7 @@ use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::IsIdentity;
 use digest::Digest;
+use ed25519_dalek::Signer as _;
 use rand_core::{CryptoRng, Rng};
 use zeroize::Zeroizing;
 
@@ -35,16 +36,16 @@ const ED25519_DOM2_PREFIX: &[u8] = b"SigEd25519 no Ed25519 collisions";
 fn generate_keypair<R: Rng + CryptoRng>(rng: &mut R) -> (Vec<u8>, Vec<u8>) {
     let mut seed = Zeroizing::new([0u8; 32]);
     rng.fill_bytes(&mut *seed);
-    let sk = ed25519_zebra::SigningKey::from(*seed);
-    let vk = sk.verification_key();
-    (seed.to_vec(), vk.as_ref().to_vec())
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let vk = sk.verifying_key();
+    (seed.to_vec(), vk.to_bytes().to_vec())
 }
 
 /// Derive the 32-byte Curve25519 public key from a 32-byte seed `prv`.
 fn derive_public_from_seed(alg_name: &str, prv: &[u8]) -> Result<Vec<u8>> {
     let seed = seed_from_slice(alg_name, prv)?;
-    let sk = ed25519_zebra::SigningKey::from(*seed);
-    Ok(sk.verification_key().as_ref().to_vec())
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    Ok(sk.verifying_key().to_bytes().to_vec())
 }
 
 /// Copy a 32-byte private seed into a [`Zeroizing`] array or return
@@ -102,8 +103,11 @@ impl SigningAlgorithm for Ed25519 {
 
     fn sign_with_rng<R: Rng + CryptoRng>(prv: &[u8], cad: &[u8], _rng: &mut R) -> Result<Vec<u8>> {
         let seed = seed_from_slice(Self::PARAMS.name, prv)?;
-        let sk = ed25519_zebra::SigningKey::from(*seed);
-        Ok(sk.sign(cad).to_bytes().to_vec())
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let sig = sk.try_sign(cad).map_err(|e| {
+            Error::InvalidKey(format!("{}: signing failed: {e}", Self::PARAMS.name))
+        })?;
+        Ok(sig.to_bytes().to_vec())
     }
 
     fn verify(pub_key: &[u8], cad: &[u8], sig: &[u8]) -> bool {

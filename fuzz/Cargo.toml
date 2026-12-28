@@ -1,0 +1,30 @@
+[package]
+edition = "2024"
+name    = "coz-rs-fuzz"
+publish = false
+version = "0.0.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+coz-rs        = { path = "../coz-rs", features = ["full"] }
+libfuzzer-sys = "0.4"
+serde_json    = "1"
+
+# Exclude from the parent workspace so `cargo-fuzz` can build independently.
+[workspace]
+
+[[bin]]
+bench = false
+doc   = false
+name  = "fuzz_b64"
+path  = "fuzz_targets/fuzz_b64.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "fuzz_timestamp"
+path  = "fuzz_targets/fuzz_timestamp.rs"
+test  = false

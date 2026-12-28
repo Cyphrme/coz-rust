@@ -28,10 +28,11 @@ communication.
 
 ## Highlights
 
-- **Coz 1.0 spec conformant** — passes 113/113 non-deferred shared conformance
-  vectors (`coz-rs/tests/fixtures/vectors.json`, with `--all-features`; 106/106
-  under pure-Rust default features) and implements all 16 canonical error codes
-  (`ErrorCode`, matching `coz-rs/tests/fixtures/errors.json`).
+- **Coz 1.0 spec conformant** — passes **119/119 (100%)** shared conformance
+  vectors (`coz-rs/tests/fixtures/vectors.json`, with `--all-features`; 112/119
+  under pure-Rust default features, where the 7 `BLS12-381` vectors are opt-in)
+  and implements all 16 canonical error codes (`ErrorCode`, matching
+  `coz-rs/tests/fixtures/errors.json`).
 - **`#![no_std]` + `alloc` core** — works without the standard library via
   `--no-default-features` and explicit RNG/timestamp APIs; `std`-only
   conveniences (OS CSPRNG, `Timestamp::now()`) sit behind the `std` feature.
@@ -51,19 +52,32 @@ communication.
 
 ### Signing Algorithms
 
-| Algorithm         | Status        | Hash    | `pub` / `prv` / `sig` (B) | Feature     | Notes                                                           |
-| ----------------- | ------------- | ------- | ------------------------- | ----------- | --------------------------------------------------------------- |
-| `ES256`           | Supported     | SHA-256 | 64 / 32 / 64              | `ecdsa`     | Pure Rust; ECDSA P-256, RFC 6979, low-S normalized, signs H(cad) |
-| `ES384`           | Supported     | SHA-384 | 96 / 48 / 96              | `ecdsa`     | Pure Rust; ECDSA P-384, RFC 6979, low-S normalized, signs H(cad) |
-| `ES512`           | Supported     | SHA-512 | 132 / 66 / 132            | `ecdsa`     | Pure Rust; ECDSA P-521, RFC 6979, low-S normalized, signs H(cad) |
-| `ES256k`          | Supported     | SHA-256 | 64 / 32 / 64              | `es256k`    | Pure Rust; ECDSA secp256k1, RFC 6979, low-S normalized          |
-| `Ed25519`         | Supported     | SHA-512 | 32 / 32 / 64              | `ed25519`   | Pure Rust; RFC 8032 signing, ZIP-215 cofactored verification    |
-| `Ed25519ph`       | Supported     | SHA-512 | 32 / 32 / 64              | `ed25519`   | Pure Rust; RFC 8032 pre-hashed Ed25519, ZIP-215 verification    |
-| `MLDSA65-Ed25519` | Supported     | SHA-512 | 1984 / 64 / 3373          | `mldsa`     | Pure Rust; RFC 10073 post-quantum composite ML-DSA-65 + Ed25519 |
-| `BLS12-381`       | Opt-in        | SHA-256 | 96 / 32 / 48              | `bls12-381` | Minimal-signature-size BLS (`NUL` ciphersuite) via audited `blst` |
-| Symmetric (custom)| Extensible    | Any HMAC| 0 / >=16 / custom         | `symmetric` | `SymmetricAlgorithm` + `SymmetricKey<S>` + `Registry::register_sym`; no built-ins per Coz 1.0 |
-| `ES224`           | Deferred      | SHA-224 | 56 / 28 / 56              | —           | Deferred pending a `p224` release aligned with `ecdsa 0.17`     |
-| `Ed448`/`Ed448ph` | Deferred      | SHAKE256| 57 / 57 / 114             | —           | Deferred pending an audited `no_std` Curve448 crate on `digest 0.11` |
+10 built-in Coz 1.0 asymmetric signing algorithms are supported (plus extensible
+custom signing and symmetric algorithms):
+
+| Algorithm         | Status        | Hash     | `pub` / `prv` / `sig` (B) | Feature     | Notes                                                           |
+| ----------------- | ------------- | -------- | ------------------------- | ----------- | --------------------------------------------------------------- |
+| `ES256`           | Supported     | SHA-256  | 64 / 32 / 64              | `ecdsa`     | Pure Rust; ECDSA P-256, RFC 6979, low-S normalized, signs H(cad) |
+| `ES384`           | Supported     | SHA-384  | 96 / 48 / 96              | `ecdsa`     | Pure Rust; ECDSA P-384, RFC 6979, low-S normalized, signs H(cad) |
+| `ES512`           | Supported     | SHA-512  | 132 / 66 / 132            | `ecdsa`     | Pure Rust; ECDSA P-521, RFC 6979, low-S normalized, signs H(cad) |
+| `ES256k`          | Supported     | SHA-256  | 64 / 32 / 64              | `es256k`    | Pure Rust; ECDSA secp256k1, RFC 6979, low-S normalized          |
+| `Ed25519`         | Supported     | SHA-512  | 32 / 32 / 64              | `ed25519`   | Pure Rust; RFC 8032 signing, ZIP-215 cofactored verification    |
+| `Ed25519ph`       | Supported     | SHA-512  | 32 / 32 / 64              | `ed25519`   | Pure Rust; RFC 8032 pre-hashed Ed25519, ZIP-215 verification    |
+| `Ed448`           | Supported     | SHAKE256 | 57 / 57 / 114             | `ed448`     | Pure Rust; RFC 8032 signing, canonical + cofactored verification |
+| `Ed448ph`         | Supported     | SHAKE256 | 57 / 57 / 114             | `ed448`     | Pure Rust; RFC 8032 pre-hashed Ed448, canonical + cofactored verification |
+| `MLDSA65-Ed25519` | Supported     | SHA-512  | 1984 / 64 / 3373          | `mldsa`     | Pure Rust; RFC 10073 post-quantum composite ML-DSA-65 + Ed25519 |
+| `BLS12-381`       | Opt-in        | SHA-256  | 96 / 32 / 48              | `bls12-381` | Minimal-signature-size BLS (`NUL` ciphersuite) via audited `blst` |
+| Symmetric (custom)| Extensible    | Any HMAC | 0 / >=16 / custom         | `symmetric` | `SymmetricAlgorithm` + `SymmetricKey<S>` + `Registry::register_sym`; no built-ins per Coz 1.0 |
+| `ES224`           | Deferred      | SHA-224  | 56 / 28 / 56              | —           | Deferred pending a `p224` release aligned with `ecdsa 0.17`     |
+
+> **Security note (`Ed448` / `Ed448ph`):** Curve448 field and point arithmetic
+> uses the pure-Rust `#![no_std]` crate `ed448-goldilocks-plus`, which has not
+> undergone a formal third-party cryptographic audit. `coz-rs` encapsulates it
+> behind its own constant-time RFC 8032 seed expansion/signing, strict
+> RFC 8032 §5.2.3 canonical point decoding, exact `S < L` scalar checking, and
+> cofactored `[4]R = [4]([S]B - [k]A)` verification. Disable the `ed448`
+> feature with `default-features = false` if you require only audited curve
+> backends.
 
 ### Hash Algorithms
 
@@ -82,7 +96,7 @@ clone-safe streaming (`HashStreamer`), HMAC (`HmacHashAlgorithm` /
 
 | Feature     | Default | Description                                                                                 |
 | ----------- | ------- | ------------------------------------------------------------------------------------------- |
-| `default`   | Yes     | 100% pure Rust: `std`, `ecdsa`, `es256k`, `ed25519`, `mldsa`, `sha2`, `sha3`, `blake3`, `symmetric` |
+| `default`   | Yes     | 100% pure Rust: `std`, `ecdsa`, `es256k`, `ed25519`, `ed448`, `mldsa`, `sha2`, `sha3`, `blake3`, `symmetric` |
 | `full`      | No      | `default` + `bls12-381` (uses `blst`, which compiles C/assembly)                            |
 | `std`       | Yes     | Enables OS CSPRNG helpers (`generate`, `sign`, `revoke`), `Timestamp::now()`, and `std` impls |
 | `sha2`      | Yes     | `SHA-224`, `SHA-256`, `SHA-384`, `SHA-512`                                                  |
@@ -91,6 +105,7 @@ clone-safe streaming (`HashStreamer`), HMAC (`HmacHashAlgorithm` /
 | `ecdsa`     | Yes     | `ES256`, `ES384`, `ES512` (enables `sha2`)                                                  |
 | `es256k`    | Yes     | `ES256k` (enables `sha2`)                                                                   |
 | `ed25519`   | Yes     | `Ed25519`, `Ed25519ph` (enables `sha2`)                                                     |
+| `ed448`     | Yes     | `Ed448`, `Ed448ph` (enables `sha3`)                                                         |
 | `mldsa`     | Yes     | `MLDSA65-Ed25519` (enables `ed25519`)                                                       |
 | `bls12-381` | No      | `BLS12-381` via `blst` (enables `sha2`)                                                     |
 | `symmetric` | Yes     | `SymmetricKey<S>`, `compute_symmetric_thumbprint`, and `HmacHashAlgorithm` on built-in hashes |

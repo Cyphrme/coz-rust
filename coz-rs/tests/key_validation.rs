@@ -1,8 +1,10 @@
-//! A public key is validated where it is built from `(alg, pub)`: the bytes
-//! must be a key of the algorithm (right length, a valid curve point), and
-//! `Key::verify_coz` can never succeed under a key that `Key::thumbprint`
-//! refuses. Per Coz 1.0 / issue #16 (ZIP-215), Ed25519 low-order and
-//! non-canonical points are valid keys.
+//! Public key validation rules matching Go `Coz_1.0.0`:
+//! - ECDSA keys (`ES256`, `ES384`, `ES512`) must be the exact length and a valid
+//!   point on the curve in `Key::thumbprint` / `Key::consistent` (`ErrorCode::Key`).
+//! - Ed25519 enforces only the 32-byte length in `Key::thumbprint` / `Key::consistent`
+//!   (matching `Cyphrme/Coz/ed25519.go`), while off-curve 32-byte encodings (such as
+//!   `y = 2`) fail verification with `Ok(false)` (`invalid`). Low-order and
+//!   non-canonical Ed25519 points verify per ZIP-215 / issue #16.
 
 use coz_rs::{Coz, ErrorCode, Key, NonEmptyB64, Registry};
 use proptest::prelude::*;
@@ -117,14 +119,37 @@ fn non_canonical_ed25519_encodings_are_accepted() {
     assert!(check_tmb("Ed25519", &neg_id).is_ok());
 }
 
-/// Bytes that decode to no curve point are not an Ed25519 key. y = 2 has no
-/// x on the curve.
+/// Matching Go `Coz_1.0.0` (`Cyphrme/Coz/ed25519.go`), an off-curve 32-byte
+/// Ed25519 encoding (such as `y = 2`) passes `Key::thumbprint` (length check
+/// only) and is rejected during `Key::verify_coz` with `Ok(false)` (`invalid`),
+/// while wrong-length Ed25519 public keys fail with `ErrorCode::Key`.
 #[test]
-fn an_ed25519_encoding_off_the_curve_is_refused() {
+fn an_ed25519_encoding_off_the_curve_fails_verification_not_thumbprint() {
+    let reg = Registry::standard();
     let mut y2 = vec![0u8; 32];
     y2[0] = 2;
+    assert!(check_tmb("Ed25519", &y2).is_ok());
+
+    let key = Key {
+        alg: Some("Ed25519".into()),
+        pub_key: Some(y2),
+        ..Key::default()
+    };
+    let mut sig = vec![0u8; 64];
+    sig[0] = 1;
+    let coz = Coz {
+        pay: Some(br#"{"alg":"Ed25519","now":1}"#.to_vec()),
+        sig: Some(NonEmptyB64::new(sig).unwrap()),
+        ..Coz::default()
+    };
+    assert!(!key.verify_coz(&coz, &reg).unwrap());
+
     assert_eq!(
-        check_tmb("Ed25519", &y2).unwrap_err().code(),
+        check_tmb("Ed25519", &[0u8; 31]).unwrap_err().code(),
+        ErrorCode::Key
+    );
+    assert_eq!(
+        check_tmb("Ed25519", &[0u8; 33]).unwrap_err().code(),
         ErrorCode::Key
     );
 }

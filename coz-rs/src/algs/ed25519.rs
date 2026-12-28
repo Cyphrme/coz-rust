@@ -5,7 +5,9 @@
 //! - Rejects `S >= L`
 //! - Accepts `S = 0`, low-order `A` and `R`, and non-canonical point encodings
 //!   for `A` and `R`
-//! - Rejects off-curve encodings in [`Ed25519::check_public`]
+//! - Matches Go `Coz_1.0.0` (`Cyphrme/Coz/ed25519.go`), where `ed25519Alg`
+//!   enforces only the 32-byte length in `check_public` and rejects off-curve
+//!   public keys during signature verification (`verify` returns `false`)
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -49,6 +51,10 @@ impl SigningAlgorithm for Ed25519 {
     }
 
     fn check_public(pub_key: &[u8]) -> Result<()> {
+        // Matches Go `Coz_1.0.0` (`Cyphrme/Coz/ed25519.go`), where `ed25519Alg`
+        // intentionally does not implement `PubChecker`: `Thumbprint` and
+        // `Consistent` enforce only the 32-byte length, while off-curve bytes
+        // fail signature verification (`Ok(false)` / `invalid`).
         if pub_key.len() != Self::PARAMS.pub_size {
             return Err(Error::InvalidKey(format!(
                 "{}: expected {}-byte pub, got {}",
@@ -57,15 +63,6 @@ impl SigningAlgorithm for Ed25519 {
                 pub_key.len()
             )));
         }
-        // ZIP-215 / Coz issue #16: accepts all 8 small-order points and all
-        // non-canonical encodings, while refusing bytes that do not decode to
-        // a point on Edwards25519 (e.g. y = 2).
-        ed25519_zebra::VerificationKey::try_from(pub_key).map_err(|_| {
-            Error::InvalidKey(format!(
-                "{}: public key does not decode to a Curve25519 point",
-                Self::PARAMS.name
-            ))
-        })?;
         Ok(())
     }
 
@@ -128,11 +125,20 @@ mod tests {
         assert!(Ed25519::check_public(&pub_id).is_ok());
         assert!(Ed25519::check_public(&pub_id_nc).is_ok());
 
-        // Off-curve y = 2 rejected.
+        // Off-curve 32-byte encoding (y = 2) passes check_public (matching Go
+        // `Coz_1.0.0`) and is rejected during signature verification.
         let mut off_curve = [0u8; 32];
         off_curve[0] = 2;
+        assert!(Ed25519::check_public(&off_curve).is_ok());
+        assert!(!Ed25519::verify(&off_curve, &cad, &[0u8; 64]));
+
+        // Wrong-length public keys fail check_public with ErrorCode::Key.
         assert_eq!(
-            Ed25519::check_public(&off_curve).unwrap_err().code(),
+            Ed25519::check_public(&[0u8; 31]).unwrap_err().code(),
+            ErrorCode::Key
+        );
+        assert_eq!(
+            Ed25519::check_public(&[0u8; 33]).unwrap_err().code(),
             ErrorCode::Key
         );
 

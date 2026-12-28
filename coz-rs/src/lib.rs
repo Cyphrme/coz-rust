@@ -35,8 +35,10 @@ mod raw;
 pub mod revoke;
 #[cfg(feature = "std")]
 mod strict;
+pub mod timestamp;
 
 pub use alg::{Alg, Algorithm, ES256, ES384, ES512, Ed25519, HashAlg};
+pub use b64::{B64, NonEmptyB64};
 // Re-export crypto primitives for downstream crates
 pub use base64ct;
 pub use canon::{
@@ -53,3 +55,4 @@ pub use key::{
 pub use revoke::{RVK_MAX_SIZE, is_valid_rvk, revoke, revoke_json, validate_revoke_size};
 #[cfg(feature = "sha2")]
 pub use sha2;
+pub use timestamp::{MAX_SAFE_TIMESTAMP, Timestamp};

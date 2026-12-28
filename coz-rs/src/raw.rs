@@ -200,7 +200,7 @@ pub(crate) fn decode_json_string_array(raw: &[u8]) -> Result<Vec<String>> {
                     Some(_) => {
                         let mut discard = Vec::new();
                         sc.value(&mut discard, 1)?;
-                        return Err(Error::Type(format!("/can/{}: must be a string", out.len())));
+                        return Err(Error::Type(format!("/{}: must be a string", out.len())));
                     },
                     None => return Err(bad("unterminated array")),
                 }
@@ -782,13 +782,8 @@ mod tests {
 
     #[test]
     fn deep_nesting_rejected_cleanly_without_overflow() {
-        let mut deep = Vec::new();
-        for _ in 0..300 {
-            deep.push(b'[');
-        }
-        for _ in 0..300 {
-            deep.push(b']');
-        }
+        let mut deep = vec![b'['; 300];
+        deep.extend(core::iter::repeat_n(b']', 300));
         assert_eq!(check_json_value(&deep).unwrap_err().code(), ErrorCode::Json);
     }
 

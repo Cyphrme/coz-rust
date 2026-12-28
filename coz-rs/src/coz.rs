@@ -605,11 +605,19 @@ impl Pay {
     }
 }
 
+fn join_pointer(ptr: &str, msg: &str) -> String {
+    if msg.starts_with('/') {
+        format!("{ptr}{msg}")
+    } else {
+        format!("{ptr}: {msg}")
+    }
+}
+
 fn with_pointer(ptr: &str, err: Error) -> Error {
     match err {
-        Error::Type(msg) => Error::Type(format!("{ptr}: {msg}")),
-        Error::Empty(msg) => Error::Empty(format!("{ptr}: {msg}")),
-        Error::InvalidTimestamp(msg) => Error::InvalidTimestamp(format!("{ptr}: {msg}")),
+        Error::Type(msg) => Error::Type(join_pointer(ptr, &msg)),
+        Error::Empty(msg) => Error::Empty(join_pointer(ptr, &msg)),
+        Error::InvalidTimestamp(msg) => Error::InvalidTimestamp(join_pointer(ptr, &msg)),
         other => other,
     }
 }

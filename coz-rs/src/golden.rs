@@ -4,6 +4,9 @@
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use base64ct::{Base64UrlUnpadded, Encoding};
     use sha2::{Digest, Sha256};
 

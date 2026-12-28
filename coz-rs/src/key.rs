@@ -4,12 +4,16 @@
 //! RustCrypto implementations and add Coz-specific functionality like
 //! thumbprint calculation.
 
-use std::marker::PhantomData;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+use core::marker::PhantomData;
 
-use rand::{CryptoRng, RngCore};
+use rand_core::{CryptoRng, Rng};
 use serde::{Deserialize, Serialize};
 
-use crate::alg::{Algorithm, ES256, ES384, ES512, Ed25519};
+use crate::alg::Algorithm;
 
 // ============================================================================
 // Thumbprint
@@ -41,8 +45,8 @@ impl Thumbprint {
     }
 }
 
-impl std::fmt::Display for Thumbprint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Thumbprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_b64())
     }
 }
@@ -59,38 +63,14 @@ impl AsRef<[u8]> for Thumbprint {
 /// This module provides the internal trait used for algorithm dispatch.
 /// It is public to allow downstream crates to specify trait bounds.
 pub mod ops {
-    use std::convert::Infallible;
-
+    #[cfg(feature = "ecdsa")]
+    use alloc::vec;
+    #[cfg(any(feature = "ecdsa", feature = "ed25519"))]
+    use alloc::vec::Vec;
+    #[cfg(feature = "ecdsa")]
     use p256::elliptic_curve::Generate;
-    use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
 
     use super::*;
-
-    /// Presents a `rand` 0.8 generator as a `rand_core` 0.10 one.
-    ///
-    /// The ECDSA curve crates take `rand_core` 0.10 generators while the
-    /// public API and Ed25519 key generation use `rand_core` 0.6; this keeps the
-    /// public RNG bounds stable.
-    struct CurveRng<'a, R>(&'a mut R);
-
-    impl<R: RngCore> TryRng for CurveRng<'_, R> {
-        type Error = Infallible;
-
-        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-            Ok(self.0.next_u32())
-        }
-
-        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-            Ok(self.0.next_u64())
-        }
-
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-            self.0.fill_bytes(dst);
-            Ok(())
-        }
-    }
-
-    impl<R: RngCore + CryptoRng> TryCryptoRng for CurveRng<'_, R> {}
 
     /// Trait for algorithm-specific key operations.
     ///
@@ -104,7 +84,7 @@ pub mod ops {
         type VerifyingKeyInner;
 
         /// Generate a new signing key using the provided RNG.
-        fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner;
+        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner;
         /// Extract the verifying key from a signing key.
         fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner;
         /// Reconstruct a verifying key from raw public key bytes.
@@ -122,12 +102,13 @@ pub mod ops {
     }
 
     // ES256
-    impl KeyOps for ES256 {
+    #[cfg(feature = "ecdsa")]
+    impl KeyOps for crate::alg::ES256 {
         type SigningKeyInner = p256::ecdsa::SigningKey;
         type VerifyingKeyInner = p256::ecdsa::VerifyingKey;
 
-        fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p256::ecdsa::SigningKey::generate_from_rng(&mut CurveRng(rng))
+        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
+            p256::ecdsa::SigningKey::generate_from_rng(rng)
         }
 
         fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
@@ -182,12 +163,13 @@ pub mod ops {
     }
 
     // ES384
-    impl KeyOps for ES384 {
+    #[cfg(feature = "ecdsa")]
+    impl KeyOps for crate::alg::ES384 {
         type SigningKeyInner = p384::ecdsa::SigningKey;
         type VerifyingKeyInner = p384::ecdsa::VerifyingKey;
 
-        fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p384::ecdsa::SigningKey::generate_from_rng(&mut CurveRng(rng))
+        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
+            p384::ecdsa::SigningKey::generate_from_rng(rng)
         }
 
         fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
@@ -239,12 +221,13 @@ pub mod ops {
     }
 
     // ES512
-    impl KeyOps for ES512 {
+    #[cfg(feature = "ecdsa")]
+    impl KeyOps for crate::alg::ES512 {
         type SigningKeyInner = p521::ecdsa::SigningKey;
         type VerifyingKeyInner = p521::ecdsa::VerifyingKey;
 
-        fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p521::ecdsa::SigningKey::generate_from_rng(&mut CurveRng(rng))
+        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
+            p521::ecdsa::SigningKey::generate_from_rng(rng)
         }
 
         fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
@@ -300,13 +283,12 @@ pub mod ops {
     // Verification follows Coz issue #16: `[8]R = [8]([s]B - [k]A)`, reject
     // `S >= L`, accept non-canonical encodings and low-order `A` and `R`
     // (ZIP-215, as implemented by `ed25519-zebra`).
-    impl KeyOps for Ed25519 {
+    #[cfg(feature = "ed25519")]
+    impl KeyOps for crate::alg::Ed25519 {
         type SigningKeyInner = ed25519_zebra::SigningKey;
         type VerifyingKeyInner = ed25519_zebra::VerificationKey;
 
-        fn generate_signing_key<R: RngCore + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            // Fill the seed from our rand_core 0.6 rng; ed25519-zebra's own
-            // constructor takes a different rand_core major version.
+        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
             let mut seed = [0u8; 32];
             rng.fill_bytes(&mut seed);
             ed25519_zebra::SigningKey::from(seed)
@@ -374,14 +356,16 @@ impl<A: Algorithm + KeyOps> SigningKey<A> {
     /// use coz::{SigningKey, ES256};
     /// let key = SigningKey::<ES256>::generate();
     /// ```
+    #[cfg(feature = "std")]
     pub fn generate() -> Self {
-        Self::generate_with_rng(&mut rand::rngs::OsRng)
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        Self::generate_with_rng(&mut rng)
     }
 
     /// Generate a new random signing key using a custom RNG.
     ///
     /// This is useful for deterministic testing with seeded RNGs.
-    pub fn generate_with_rng<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
+    pub fn generate_with_rng<R: Rng + CryptoRng>(rng: &mut R) -> Self {
         let inner = A::generate_signing_key(rng);
         let vk_inner = A::verifying_key_from_signing(&inner);
         let pub_bytes = A::public_key_bytes(&vk_inner);
@@ -515,14 +499,22 @@ fn compute_thumbprint<A: Algorithm>(pub_bytes: &[u8]) -> Thumbprint {
 /// ```
 pub fn compute_thumbprint_for_alg(alg: &str, pub_bytes: &[u8]) -> Option<Thumbprint> {
     match alg {
-        "ES256" => thumbprint_of_valid::<ES256>(pub_bytes),
-        "ES384" => thumbprint_of_valid::<ES384>(pub_bytes),
-        "ES512" => thumbprint_of_valid::<ES512>(pub_bytes),
-        "Ed25519" => thumbprint_of_valid::<Ed25519>(pub_bytes),
-        _ => None,
+        #[cfg(feature = "ecdsa")]
+        "ES256" => thumbprint_of_valid::<crate::alg::ES256>(pub_bytes),
+        #[cfg(feature = "ecdsa")]
+        "ES384" => thumbprint_of_valid::<crate::alg::ES384>(pub_bytes),
+        #[cfg(feature = "ecdsa")]
+        "ES512" => thumbprint_of_valid::<crate::alg::ES512>(pub_bytes),
+        #[cfg(feature = "ed25519")]
+        "Ed25519" => thumbprint_of_valid::<crate::alg::Ed25519>(pub_bytes),
+        _ => {
+            let _ = pub_bytes;
+            None
+        },
     }
 }
 
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 fn thumbprint_of_valid<A>(pub_bytes: &[u8]) -> Option<Thumbprint>
 where
     A: Algorithm + KeyOps,
@@ -533,6 +525,7 @@ where
 /// Create a verifying key from raw public key bytes.
 ///
 /// This is used internally for runtime verification.
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 pub(crate) fn verifying_key_from_bytes<A>(pub_bytes: &[u8]) -> Option<VerifyingKey<A>>
 where
     A: Algorithm + KeyOps,
@@ -544,7 +537,7 @@ where
         inner,
         pub_bytes: pub_bytes.to_vec(),
         thumbprint,
-        _marker: std::marker::PhantomData,
+        _marker: PhantomData,
     })
 }
 
@@ -575,7 +568,7 @@ where
             inner: vk_inner,
             pub_bytes,
             thumbprint,
-            _marker: std::marker::PhantomData,
+            _marker: PhantomData,
         },
     })
 }
@@ -614,13 +607,14 @@ impl Alg {
     /// assert_eq!(keypair.alg, Alg::ES256);
     /// assert_eq!(keypair.pub_bytes.len(), 64); // ES256 pub size
     /// ```
+    #[cfg(all(feature = "std", feature = "ecdsa", feature = "ed25519"))]
     #[must_use]
     pub fn generate_keypair(self) -> KeyPair {
         match self {
-            Self::ES256 => generate_keypair_impl::<ES256>(self),
-            Self::ES384 => generate_keypair_impl::<ES384>(self),
-            Self::ES512 => generate_keypair_impl::<ES512>(self),
-            Self::Ed25519 => generate_keypair_impl::<Ed25519>(self),
+            Self::ES256 => generate_keypair_impl::<crate::alg::ES256>(self),
+            Self::ES384 => generate_keypair_impl::<crate::alg::ES384>(self),
+            Self::ES512 => generate_keypair_impl::<crate::alg::ES512>(self),
+            Self::Ed25519 => generate_keypair_impl::<crate::alg::Ed25519>(self),
         }
     }
 
@@ -639,10 +633,19 @@ impl Alg {
     /// ```
     pub fn derive_public_key(self, prv_bytes: &[u8]) -> Option<Vec<u8>> {
         match self {
-            Self::ES256 => derive_public_impl::<ES256>(prv_bytes),
-            Self::ES384 => derive_public_impl::<ES384>(prv_bytes),
-            Self::ES512 => derive_public_impl::<ES512>(prv_bytes),
-            Self::Ed25519 => derive_public_impl::<Ed25519>(prv_bytes),
+            #[cfg(feature = "ecdsa")]
+            Self::ES256 => derive_public_impl::<crate::alg::ES256>(prv_bytes),
+            #[cfg(feature = "ecdsa")]
+            Self::ES384 => derive_public_impl::<crate::alg::ES384>(prv_bytes),
+            #[cfg(feature = "ecdsa")]
+            Self::ES512 => derive_public_impl::<crate::alg::ES512>(prv_bytes),
+            #[cfg(feature = "ed25519")]
+            Self::Ed25519 => derive_public_impl::<crate::alg::Ed25519>(prv_bytes),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = prv_bytes;
+                None
+            },
         }
     }
 
@@ -655,6 +658,7 @@ impl Alg {
 }
 
 /// Internal helper: generate keypair for a specific algorithm type.
+#[cfg(all(feature = "std", feature = "ecdsa", feature = "ed25519"))]
 fn generate_keypair_impl<A>(alg: Alg) -> KeyPair
 where
     A: Algorithm + KeyOps,
@@ -669,6 +673,7 @@ where
 }
 
 /// Internal helper: derive public key bytes from private key bytes.
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 fn derive_public_impl<A>(prv_bytes: &[u8]) -> Option<Vec<u8>>
 where
     A: Algorithm + KeyOps,
@@ -681,11 +686,12 @@ where
 // Tests
 // ============================================================================
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std", feature = "ecdsa", feature = "ed25519"))]
 mod tests {
     use sha2::Digest;
 
     use super::*;
+    use crate::alg::{ES256, ES384, ES512, Ed25519};
 
     #[test]
     fn es256_generate_and_sign() {

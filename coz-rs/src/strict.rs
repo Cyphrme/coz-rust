@@ -3,7 +3,11 @@
 //! serde's derive and `serde_json::Value` silently keep the last of two equal
 //! names; the README requires an error (duplicate field names).
 
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use indexmap::IndexMap;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};

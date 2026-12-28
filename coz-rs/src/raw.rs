@@ -6,7 +6,10 @@
 //! digest exactly as received. A parsed-and-reserialized value cannot promise
 //! that, so canonicalization works on the input bytes instead.
 
-use std::collections::HashSet;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::error::{Error, Result};
 
@@ -28,7 +31,7 @@ pub(crate) fn members(input: &[u8]) -> Result<Vec<Member>> {
     // checked here (README: non-strict UTF-8 must error). Syntax and nesting
     // depth are serde_json's; the scanner below relies on that but still
     // returns errors rather than indexing.
-    std::str::from_utf8(input).map_err(|e| bad(&format!("invalid UTF-8: {e}")))?;
+    core::str::from_utf8(input).map_err(|e| bad(&format!("invalid UTF-8: {e}")))?;
     serde_json::from_slice::<serde::de::IgnoredAny>(input)?;
     let mut s = Scanner { b: input, i: 0 };
     s.ws();
@@ -46,7 +49,7 @@ pub(crate) fn check_time(name: &str, value: &[u8]) -> Result<()> {
     if value == b"null" {
         return Ok(());
     }
-    let n = std::str::from_utf8(value)
+    let n = core::str::from_utf8(value)
         .ok()
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse::<i64>().ok());
@@ -59,6 +62,7 @@ pub(crate) fn check_time(name: &str, value: &[u8]) -> Result<()> {
 }
 
 /// Check `now` and `rvk` in a raw pay.
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 pub(crate) fn check_pay_times(members: &[Member]) -> Result<()> {
     members
         .iter()
@@ -115,7 +119,7 @@ impl Scanner<'_> {
     fn object(&mut self) -> Result<Vec<Member>> {
         self.expect(b'{')?;
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
         self.ws();
         if self.peek() == Some(b'}') {
             self.i += 1;

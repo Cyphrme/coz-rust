@@ -4,6 +4,11 @@
 //! Revoke payloads are limited to [`RVK_MAX_SIZE`] bytes (default 2048) to
 //! prevent denial-of-service attacks.
 
+use alloc::format;
+#[cfg(feature = "std")]
+use alloc::string::ToString;
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::alg::Algorithm;
@@ -37,10 +42,17 @@ where
 {
     let timestamp = match now {
         Some(t) => t,
+        #[cfg(feature = "std")]
         None => SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| Error::InvalidTimestamp(e.to_string()))?
             .as_secs() as i64,
+        #[cfg(not(feature = "std"))]
+        None => {
+            return Err(Error::InvalidTimestamp(
+                "current time requires the `std` feature".into(),
+            ));
+        },
     };
 
     // Validate timestamp
@@ -94,28 +106,35 @@ pub fn revoke_json(
     tmb: &str,
     now: Option<i64>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    use crate::alg::{ES256, ES384, ES512, Ed25519};
-
     match alg {
-        "ES256" => revoke_with_alg::<ES256>(prv_bytes, tmb, now),
-        "ES384" => revoke_with_alg::<ES384>(prv_bytes, tmb, now),
-        "ES512" => revoke_with_alg::<ES512>(prv_bytes, tmb, now),
-        "Ed25519" => revoke_with_alg::<Ed25519>(prv_bytes, tmb, now),
-        _ => None,
+        #[cfg(feature = "ecdsa")]
+        "ES256" => revoke_with_alg::<crate::alg::ES256>(prv_bytes, tmb, now),
+        #[cfg(feature = "ecdsa")]
+        "ES384" => revoke_with_alg::<crate::alg::ES384>(prv_bytes, tmb, now),
+        #[cfg(feature = "ecdsa")]
+        "ES512" => revoke_with_alg::<crate::alg::ES512>(prv_bytes, tmb, now),
+        #[cfg(feature = "ed25519")]
+        "Ed25519" => revoke_with_alg::<crate::alg::Ed25519>(prv_bytes, tmb, now),
+        _ => {
+            let _ = (prv_bytes, tmb, now);
+            None
+        },
     }
 }
 
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 fn revoke_with_alg<A>(prv_bytes: &[u8], tmb: &str, now: Option<i64>) -> Option<(Vec<u8>, Vec<u8>)>
 where
     A: Algorithm + crate::key::ops::KeyOps,
 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     let sk = crate::key::signing_key_from_bytes::<A>(prv_bytes)?;
 
     let timestamp = match now {
         Some(t) => t,
+        #[cfg(feature = "std")]
         None => SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64,
+        #[cfg(not(feature = "std"))]
+        None => return None,
     };
 
     if timestamp <= 0 || timestamp > MAX_SAFE_INTEGER {
@@ -138,7 +157,7 @@ where
     Some((pay_bytes, sig))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std", feature = "ecdsa"))]
 mod tests {
     use super::*;
     use crate::alg::ES256;

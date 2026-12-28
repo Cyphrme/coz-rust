@@ -1,39 +1,455 @@
-//! Base64 URL-safe encoding with truncated padding (b64ut).
+//! Strict canonical RFC 4648 URL-safe base64 with truncated padding (`b64ut`).
 //!
-//! This module provides serde serialization helpers for encoding bytes as
-//! [RFC 4648](https://datatracker.ietf.org/doc/html/rfc4648) base64 URL-safe
-//! with padding truncated.
+//! Coz represents all binary wire values (keys, digests, signatures,
+//! thumbprints) using canonical `b64ut`:
 //!
-//! # Usage
+//! - URL-safe alphabet (`A-Z`, `a-z`, `0-9`, `-`, `_`)
+//! - No `=` padding
+//! - Zeroed trailing unused bits (non-canonical encodings like `"hOl"` are
+//!   rejected)
+//! - No whitespace, CR, LF, or skipped characters
 //!
-//! Apply to struct fields using `#[serde(with = "crate::b64")]`:
+//! This module provides two validated types:
 //!
-//! ```ignore
-//! use serde::{Deserialize, Serialize};
+//! - [`B64`]: allows empty bytes (`""`), intended for custom application structs.
+//! - [`NonEmptyB64`]: rejects empty bytes (`""`) with [`ErrorCode::Empty`],
+//!   enforcing Coz 1.0's non-empty rule for standard binary fields (`cad`,
+//!   `sig`, `czd`, `tmb`, `dig`, `pub`, `prv`).
 //!
-//! #[derive(Serialize, Deserialize)]
-//! pub struct Digest(#[serde(with = "crate::b64")] Vec<u8>);
-//! ```
+//! It also exposes `serde` field helpers (`#[serde(with = "crate::b64")]`).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+use core::ops::Deref;
+use core::str::FromStr;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use serde::{Deserialize, Deserializer, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-/// Serialize bytes as b64ut string.
-pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&Base64UrlUnpadded::encode_string(bytes))
+use crate::error::{Error, Result};
+
+/// Return the canonical unpadded `b64ut` string length for `byte_len` bytes.
+///
+/// Computes `ceil(4 * byte_len / 3)` without overflowing on large inputs.
+#[must_use]
+pub const fn encoded_len(byte_len: usize) -> usize {
+    (byte_len / 3) * 4
+        + match byte_len % 3 {
+            0 => 0,
+            1 => 2,
+            _ => 3,
+        }
 }
 
-/// Deserialize b64ut string to bytes.
-pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-    let s = String::deserialize(deserializer)?;
-    Base64UrlUnpadded::decode_vec(&s).map_err(de::Error::custom)
+/// Encode bytes as a canonical `b64ut` string.
+#[must_use]
+pub fn encode(bytes: &[u8]) -> String {
+    Base64UrlUnpadded::encode_string(bytes)
+}
+
+/// Strictly decode canonical `b64ut` bytes into raw bytes.
+///
+/// Rejects padding (`=`), standard base64 characters (`+`, `/`), non-canonical
+/// trailing bits, whitespace/CR/LF, and invalid lengths with
+/// [`ErrorCode::Type`](crate::ErrorCode::Type).
+pub fn decode_bytes(src: &[u8]) -> Result<Vec<u8>> {
+    let decoded = Base64UrlUnpadded::decode_vec(
+        core::str::from_utf8(src)
+            .map_err(|_| Error::Type("invalid b64ut: non-UTF-8 bytes".into()))?,
+    )
+    .map_err(|e| Error::Type(format!("invalid b64ut: {e}")))?;
+
+    // Guard against any hypothetical skipped bytes: canonical b64ut must always
+    // have exact length `encoded_len(decoded.len())`.
+    if encoded_len(decoded.len()) != src.len() {
+        return Err(Error::Type("invalid b64ut: non-canonical length".into()));
+    }
+    Ok(decoded)
+}
+
+/// Strictly decode a canonical `b64ut` string into raw bytes.
+pub fn decode(s: &str) -> Result<Vec<u8>> {
+    decode_bytes(s.as_bytes())
+}
+
+fn trim_json_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&b) = bytes.first() {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.last() {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Canonical `b64ut` byte buffer (empty allowed).
+///
+/// Encodes as `""` when empty and `"AA"` for `[0u8]`. Intended for custom
+/// application structs; Coz standard binary wire fields use [`NonEmptyB64`].
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct B64(Vec<u8>);
+
+impl B64 {
+    /// Wrap raw bytes in a [`B64`].
+    #[must_use]
+    pub const fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Strictly decode a canonical `b64ut` string (empty `""` allowed).
+    pub fn decode(s: &str) -> Result<Self> {
+        decode(s).map(Self)
+    }
+
+    /// Strictly decode canonical `b64ut` ASCII bytes (empty allowed).
+    pub fn decode_bytes(src: &[u8]) -> Result<Self> {
+        decode_bytes(src).map(Self)
+    }
+
+    /// Decode a raw JSON value token as a [`B64`].
+    ///
+    /// Rejects non-string JSON tokens (`null`, numbers, booleans, objects,
+    /// arrays) and invalid `b64ut` with [`ErrorCode::Type`](crate::ErrorCode::Type).
+    pub fn decode_json_bytes(raw: &[u8]) -> Result<Self> {
+        let trimmed = trim_json_ws(raw);
+        if trimmed.len() < 2 || trimmed.first() != Some(&b'"') || trimmed.last() != Some(&b'"') {
+            return Err(Error::Type("must be a JSON string".into()));
+        }
+        Self::decode_bytes(&trimmed[1..trimmed.len() - 1])
+    }
+
+    /// Encode as a canonical `b64ut` string.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        encode(&self.0)
+    }
+
+    /// Borrow the underlying raw bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consume and return the underlying `Vec<u8>`.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Return the number of raw bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Return `true` if the byte buffer is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Convert into [`NonEmptyB64`], failing with [`ErrorCode::Empty`](crate::ErrorCode::Empty)
+    /// if empty.
+    pub fn into_non_empty(self) -> Result<NonEmptyB64> {
+        NonEmptyB64::new(self.0)
+    }
+}
+
+impl Deref for B64 {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for B64 {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for B64 {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<&[u8]> for B64 {
+    fn from(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+}
+
+impl From<B64> for Vec<u8> {
+    fn from(b64: B64) -> Self {
+        b64.0
+    }
+}
+
+impl From<NonEmptyB64> for B64 {
+    fn from(b64: NonEmptyB64) -> Self {
+        Self(b64.0)
+    }
+}
+
+impl fmt::Display for B64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.encode())
+    }
+}
+
+impl fmt::Debug for B64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("B64").field(&self.encode()).finish()
+    }
+}
+
+impl FromStr for B64 {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::decode(s)
+    }
+}
+
+impl Serialize for B64 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.encode())
+    }
+}
+
+impl<'de> Deserialize<'de> for B64 {
+    /// Deserializes a canonical `b64ut` JSON string via `serde`.
+    ///
+    /// Note that `serde` JSON deserializers unescape string escapes such as
+    /// `\u0041` before visiting `&str`. Wire-level Coz parsing should call
+    /// [`B64::decode_json_bytes`] on raw JSON tokens to forbid non-canonical
+    /// escaped encodings.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        struct B64Visitor;
+
+        impl de::Visitor<'_> for B64Visitor {
+            type Value = B64;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a canonical b64ut string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> core::result::Result<Self::Value, E> {
+                B64::decode(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(B64Visitor)
+    }
+}
+
+/// Non-empty canonical `b64ut` byte buffer.
+///
+/// Guarantees `!self.as_bytes().is_empty()` at construction time. Used for Coz
+/// standard binary fields (`cad`, `sig`, `czd`, `tmb`, `dig`, `pub`, `prv`)
+/// where a present empty string `""` must fail with
+/// [`ErrorCode::Empty`](crate::ErrorCode::Empty) while invalid `b64ut` or
+/// non-string JSON values fail with [`ErrorCode::Type`](crate::ErrorCode::Type).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonEmptyB64(Vec<u8>);
+
+impl NonEmptyB64 {
+    /// Wrap non-empty raw bytes, rejecting empty slices with
+    /// [`ErrorCode::Empty`](crate::ErrorCode::Empty).
+    pub fn new(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.is_empty() {
+            return Err(Error::Empty("b64ut field must not be empty".into()));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Strictly decode a non-empty canonical `b64ut` string.
+    ///
+    /// Empty `""` returns [`ErrorCode::Empty`](crate::ErrorCode::Empty);
+    /// invalid `b64ut` returns [`ErrorCode::Type`](crate::ErrorCode::Type).
+    pub fn decode(s: &str) -> Result<Self> {
+        Self::decode_bytes(s.as_bytes())
+    }
+
+    /// Strictly decode non-empty canonical `b64ut` ASCII bytes.
+    pub fn decode_bytes(src: &[u8]) -> Result<Self> {
+        let decoded = decode_bytes(src)?;
+        Self::new(decoded)
+    }
+
+    /// Decode a raw JSON value token as a [`NonEmptyB64`].
+    ///
+    /// Non-string tokens (`null`, numbers, etc.) and invalid `b64ut` fail with
+    /// [`ErrorCode::Type`](crate::ErrorCode::Type); `""` fails with
+    /// [`ErrorCode::Empty`](crate::ErrorCode::Empty).
+    pub fn decode_json_bytes(raw: &[u8]) -> Result<Self> {
+        let b64 = B64::decode_json_bytes(raw)?;
+        b64.into_non_empty()
+    }
+
+    /// Encode as a canonical `b64ut` string.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        encode(&self.0)
+    }
+
+    /// Borrow the underlying raw bytes (guaranteed non-empty).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consume and return the underlying `Vec<u8>`.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Convert into [`B64`].
+    #[must_use]
+    pub fn into_b64(self) -> B64 {
+        B64(self.0)
+    }
+
+    /// Return the number of raw bytes (always `>= 1`).
+    #[must_use]
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Deref for NonEmptyB64 {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for NonEmptyB64 {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<u8>> for NonEmptyB64 {
+    type Error = Error;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self> {
+        Self::new(bytes)
+    }
+}
+
+impl TryFrom<&[u8]> for NonEmptyB64 {
+    type Error = Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self> {
+        Self::new(bytes.to_vec())
+    }
+}
+
+impl TryFrom<B64> for NonEmptyB64 {
+    type Error = Error;
+
+    fn try_from(b64: B64) -> Result<Self> {
+        b64.into_non_empty()
+    }
+}
+
+impl From<NonEmptyB64> for Vec<u8> {
+    fn from(b64: NonEmptyB64) -> Self {
+        b64.0
+    }
+}
+
+impl fmt::Display for NonEmptyB64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.encode())
+    }
+}
+
+impl fmt::Debug for NonEmptyB64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("NonEmptyB64").field(&self.encode()).finish()
+    }
+}
+
+impl FromStr for NonEmptyB64 {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::decode(s)
+    }
+}
+
+impl Serialize for NonEmptyB64 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.encode())
+    }
+}
+
+impl<'de> Deserialize<'de> for NonEmptyB64 {
+    /// Deserializes a non-empty canonical `b64ut` JSON string via `serde`.
+    ///
+    /// Note that `serde` JSON deserializers unescape string escapes such as
+    /// `\u0041` before visiting `&str`. Wire-level Coz parsing should call
+    /// [`NonEmptyB64::decode_json_bytes`] on raw JSON tokens to forbid
+    /// non-canonical escaped encodings.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        struct NonEmptyB64Visitor;
+
+        impl de::Visitor<'_> for NonEmptyB64Visitor {
+            type Value = NonEmptyB64;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a non-empty canonical b64ut string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> core::result::Result<Self::Value, E> {
+                NonEmptyB64::decode(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(NonEmptyB64Visitor)
+    }
+}
+
+/// Serialize bytes as a canonical `b64ut` string (for `#[serde(with = "crate::b64")]`).
+pub fn serialize<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> core::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&encode(bytes))
+}
+
+/// Deserialize a canonical `b64ut` string to bytes (for `#[serde(with = "crate::b64")]`).
+pub fn deserialize<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> core::result::Result<Vec<u8>, D::Error> {
+    B64::deserialize(deserializer).map(B64::into_bytes)
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use serde::{Deserialize, Serialize};
 
     use super::*;
+    use crate::ErrorCode;
 
     /// Simple wrapper for testing serde with b64
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -56,6 +472,10 @@ mod tests {
         assert_eq!(json, r#""""#);
         let decoded: TestBytes = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, original);
+
+        let b = B64::decode("").unwrap();
+        assert!(b.is_empty());
+        assert_eq!(b.encode(), "");
     }
 
     #[test]
@@ -66,6 +486,10 @@ mod tests {
         assert_eq!(json, r#""AA""#);
         let decoded: TestBytes = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, original);
+
+        let ne = NonEmptyB64::decode("AA").unwrap();
+        assert_eq!(ne.as_bytes(), &[0]);
+        assert_eq!(ne.encode(), "AA");
     }
 
     #[test]
@@ -90,19 +514,40 @@ mod tests {
 
     #[test]
     fn url_safe_alphabet() {
-        // Verify URL-safe characters are used (- and _ instead of + and /)
-        // Bytes that would produce + and / in standard base64
-        let bytes = vec![0xfb, 0xff, 0xbf]; // Would be +/+/ in standard
-        let encoded = Base64UrlUnpadded::encode_string(&bytes);
+        let bytes = vec![0xfb, 0xff, 0xbf];
+        let encoded = encode(&bytes);
         assert!(!encoded.contains('+'), "should use - not +");
         assert!(!encoded.contains('/'), "should use _ not /");
     }
 
-    // ===== JSON struct tests (like Go's B64Struct) =====
+    #[test]
+    fn encoded_len_matches_registry_table() {
+        for (raw, b64) in [
+            (0, 0),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (28, 38),
+            (32, 43),
+            (48, 64),
+            (56, 75),
+            (57, 76),
+            (64, 86),
+            (66, 88),
+            (96, 128),
+            (114, 152),
+            (132, 176),
+            (1984, 2646),
+            (3373, 4498),
+        ] {
+            assert_eq!(encoded_len(raw), b64, "byte_len={raw}");
+        }
+    }
+
+    // ===== JSON struct tests =====
 
     #[test]
     fn json_struct_round_trip() {
-        // From Go: {"B":"AP8"}
         let original = B64Struct { b: vec![0, 255] };
         let json = serde_json::to_string(&original).unwrap();
         assert_eq!(json, r#"{"B":"AP8"}"#);
@@ -117,40 +562,91 @@ mod tests {
         assert_eq!(decoded.b, vec![0, 255]);
     }
 
-    // ===== Error cases =====
+    // ===== Strict error code tests =====
+
+    #[test]
+    fn non_empty_rejects_empty_with_empty_code() {
+        assert_eq!(
+            NonEmptyB64::decode("").unwrap_err().code(),
+            ErrorCode::Empty
+        );
+        assert_eq!(
+            NonEmptyB64::decode_json_bytes(br#""""#).unwrap_err().code(),
+            ErrorCode::Empty
+        );
+        assert_eq!(
+            NonEmptyB64::new(vec![]).unwrap_err().code(),
+            ErrorCode::Empty
+        );
+        assert!(serde_json::from_str::<NonEmptyB64>(r#""""#).is_err());
+    }
+
+    #[test]
+    fn rejects_non_string_json_with_type_code() {
+        for raw in ["null", "5", "true", "false", "{}", "[]", "\""] {
+            assert_eq!(
+                B64::decode_json_bytes(raw.as_bytes()).unwrap_err().code(),
+                ErrorCode::Type,
+                "B64 raw={raw}"
+            );
+            assert_eq!(
+                NonEmptyB64::decode_json_bytes(raw.as_bytes())
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Type,
+                "NonEmptyB64 raw={raw}"
+            );
+            assert!(serde_json::from_str::<B64>(raw).is_err());
+            assert!(serde_json::from_str::<NonEmptyB64>(raw).is_err());
+        }
+    }
 
     #[test]
     fn decode_invalid_base64() {
-        let result: Result<TestBytes, _> = serde_json::from_str(r#""not valid!!!""#);
-        assert!(result.is_err());
+        for bad in [
+            "not valid!!!",
+            "x",
+            "AP8=",
+            "AA==",
+            "+/+/",
+            "hOl",
+            "AB",
+            "U5XUZots-WmQYcQWmsO751Xk0yeVi9XUKWQ2mGz6Aqh",
+            "AA\n",
+            "AA\r",
+            "A\nA",
+            "A\r\nA",
+            "AA ",
+            " AA",
+        ] {
+            assert_eq!(
+                B64::decode(bad).unwrap_err().code(),
+                ErrorCode::Type,
+                "bad={bad:?}"
+            );
+            assert_eq!(
+                NonEmptyB64::decode(bad).unwrap_err().code(),
+                ErrorCode::Type,
+                "bad={bad:?}"
+            );
+        }
     }
 
     #[test]
     fn decode_non_canonical_rejected() {
-        // From Go test: "hOk" and "hOl" both decode to same bytes (0x84, 0xE9)
-        // in non-strict mode, but "hOl" is non-canonical and should error.
-        // base64ct uses strict decoding so "hOl" should fail.
-        let canonical: Result<TestBytes, _> = serde_json::from_str(r#""hOk""#);
-        assert!(canonical.is_ok());
-
-        let non_canonical: Result<TestBytes, _> = serde_json::from_str(r#""hOl""#);
-        assert!(
-            non_canonical.is_err(),
-            "non-canonical base64 should be rejected"
-        );
+        assert!(B64::decode("hOk").is_ok());
+        assert_eq!(B64::decode("hOl").unwrap_err().code(), ErrorCode::Type);
     }
 
     #[test]
     fn decode_with_padding_rejected() {
-        // Padding characters should be rejected in b64ut
-        let result: Result<TestBytes, _> = serde_json::from_str(r#""AP8=""#);
+        let result: core::result::Result<TestBytes, _> = serde_json::from_str(r#""AP8=""#);
         assert!(result.is_err(), "padding should be rejected");
     }
 
     #[test]
     fn decode_standard_base64_rejected() {
-        // Standard base64 characters + and / should fail
-        let result: Result<TestBytes, _> = serde_json::from_str(r#""+/+/""#);
+        let result: core::result::Result<TestBytes, _> = serde_json::from_str(r#""+/+/""#);
         assert!(
             result.is_err(),
             "standard base64 alphabet should be rejected"
@@ -161,56 +657,41 @@ mod tests {
 
     #[test]
     fn golden_thumbprint() {
-        // From Coz spec: thumbprint "U5XUZots-WmQYcQWmsO751Xk0yeVi9XUKWQ2mGz6Aqg"
         let tmb_b64 = "U5XUZots-WmQYcQWmsO751Xk0yeVi9XUKWQ2mGz6Aqg";
-        let bytes = Base64UrlUnpadded::decode_vec(tmb_b64).unwrap();
-        assert_eq!(bytes.len(), 32); // SHA-256 output
-
-        let re_encoded = Base64UrlUnpadded::encode_string(&bytes);
-        assert_eq!(re_encoded, tmb_b64);
+        let tmb = NonEmptyB64::decode(tmb_b64).unwrap();
+        assert_eq!(tmb.len(), 32);
+        assert_eq!(tmb.encode(), tmb_b64);
     }
 
     #[test]
     fn golden_signature() {
-        // From Coz spec: signature for example message
         let sig_b64 = "OJ4_timgp-wxpLF3hllrbe55wdjhzGOLgRYsGO1BmIMYbo4VKAdgZHnYyIU907ZTJkVr8B81A2K8U4nQA6ONEg";
-        let bytes = Base64UrlUnpadded::decode_vec(sig_b64).unwrap();
-        assert_eq!(bytes.len(), 64); // ES256 signature size
-
-        let re_encoded = Base64UrlUnpadded::encode_string(&bytes);
-        assert_eq!(re_encoded, sig_b64);
+        let sig = NonEmptyB64::decode(sig_b64).unwrap();
+        assert_eq!(sig.len(), 64);
+        assert_eq!(sig.encode(), sig_b64);
     }
 
     #[test]
     fn golden_public_key() {
-        // From Coz spec: public key
         let pub_b64 = "2nTOaFVm2QLxmUO_SjgyscVHBtvHEfo2rq65MvgNRjORojq39Haq9rXNxvXxwba_Xj0F5vZibJR3isBdOWbo5g";
-        let bytes = Base64UrlUnpadded::decode_vec(pub_b64).unwrap();
-        assert_eq!(bytes.len(), 64); // ES256 public key (X || Y)
-
-        let re_encoded = Base64UrlUnpadded::encode_string(&bytes);
-        assert_eq!(re_encoded, pub_b64);
+        let pk = NonEmptyB64::decode(pub_b64).unwrap();
+        assert_eq!(pk.len(), 64);
+        assert_eq!(pk.encode(), pub_b64);
     }
 
     #[test]
     fn golden_cad() {
-        // From Coz spec: canonical digest
         let cad_b64 = "XzrXMGnY0QFwAKkr43Hh-Ku3yUS8NVE0BdzSlMLSuTU";
-        let bytes = Base64UrlUnpadded::decode_vec(cad_b64).unwrap();
-        assert_eq!(bytes.len(), 32); // SHA-256
-
-        let re_encoded = Base64UrlUnpadded::encode_string(&bytes);
-        assert_eq!(re_encoded, cad_b64);
+        let cad = NonEmptyB64::decode(cad_b64).unwrap();
+        assert_eq!(cad.len(), 32);
+        assert_eq!(cad.encode(), cad_b64);
     }
 
     #[test]
     fn golden_czd() {
-        // From Coz spec: coz digest
         let czd_b64 = "xrYMu87EXes58PnEACcDW1t0jF2ez4FCN-njTF0MHNo";
-        let bytes = Base64UrlUnpadded::decode_vec(czd_b64).unwrap();
-        assert_eq!(bytes.len(), 32); // SHA-256
-
-        let re_encoded = Base64UrlUnpadded::encode_string(&bytes);
-        assert_eq!(re_encoded, czd_b64);
+        let czd = NonEmptyB64::decode(czd_b64).unwrap();
+        assert_eq!(czd.len(), 32);
+        assert_eq!(czd.encode(), czd_b64);
     }
 }

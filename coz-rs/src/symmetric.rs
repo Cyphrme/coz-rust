@@ -25,13 +25,55 @@ use core::marker::PhantomData;
 use rand_core::{CryptoRng, Rng};
 use zeroize::Zeroizing;
 
-use crate::alg::{HashAlgorithm, HmacHashAlgorithm, MIN_SYM_PRV_SIZE, SymmetricAlgorithm};
+use crate::alg::{
+    AlgUse, HashAlgorithm, HmacHashAlgorithm, MIN_SYM_PRV_SIZE, SymmetricAlgorithm,
+    b64_encoded_len, validate_alg_name,
+};
 use crate::b64::{self, NonEmptyB64};
 use crate::coz::{Coz, DEFAULT_MAX_RVK_SIZE, Pay};
 use crate::error::{Error, Result};
 use crate::key::{Key, Thumbprint};
 use crate::raw;
 use crate::timestamp::Timestamp;
+
+const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn const_bytes_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn const_bytes_contains(haystack: &[u8], needle: u8) -> bool {
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 /// Compute the Coz 1.0 symmetric key thumbprint: `HMAC(prv, {"alg":"<alg>"})`.
 ///
@@ -40,21 +82,43 @@ use crate::timestamp::Timestamp;
 ///
 /// # Errors
 ///
+/// - [`ErrorCode::Empty`](crate::ErrorCode::Empty): `S::PARAMS.name` is empty.
 /// - [`ErrorCode::UnknownAlg`](crate::ErrorCode::UnknownAlg): `S::PARAMS.name`
-///   is empty or HMAC produced an empty digest.
-/// - [`ErrorCode::Key`](crate::ErrorCode::Key): `S::PARAMS` is not a valid
-///   symmetric signing algorithm, `prv.len() != S::PARAMS.prv_size`, or
-///   `prv.len() < MIN_SYM_PRV_SIZE`.
+///   is reserved (`"coz"`, `"Unknown*"`, contains `':'`), `S::PARAMS` is not a
+///   valid symmetric signing definition consistent with `S::Hash`, or HMAC
+///   produced an empty digest.
+/// - [`ErrorCode::Key`](crate::ErrorCode::Key): `prv.len() != S::PARAMS.prv_size`
+///   or `prv.len() < MIN_SYM_PRV_SIZE`.
 pub fn compute_symmetric_thumbprint<S: SymmetricAlgorithm>(prv: &[u8]) -> Result<Thumbprint> {
     let params = S::PARAMS;
-    if params.name.is_empty() {
-        return Err(Error::UnknownAlg(
-            "Thumbprint: symmetric alg name must not be empty".into(),
-        ));
+    validate_alg_name(params.name)?;
+    if params.use_kind != AlgUse::Sig
+        || !params.is_symmetric
+        || params.pub_size != 0
+        || params.pub_size_b64 != 0
+        || params.curve.is_some()
+    {
+        return Err(Error::UnknownAlg(format!(
+            "Thumbprint: alg `{}` is not a valid symmetric signing algorithm",
+            params.name
+        )));
     }
-    if !params.is_symmetric || params.pub_size != 0 || params.pub_size_b64 != 0 {
-        return Err(Error::InvalidKey(format!(
-            "Thumbprint: alg `{}` is not a valid symmetric algorithm",
+    if params.hash != S::Hash::PARAMS.name
+        || params.hash_size == 0
+        || params.hash_size != S::Hash::PARAMS.hash_size
+    {
+        return Err(Error::UnknownAlg(format!(
+            "Thumbprint: alg `{}` hash metadata disagrees with associated Hash `{}`",
+            params.name,
+            S::Hash::PARAMS.name
+        )));
+    }
+    if params.hash_size_b64 != b64_encoded_len(params.hash_size)
+        || params.prv_size_b64 != b64_encoded_len(params.prv_size)
+        || params.sig_size_b64 != b64_encoded_len(params.sig_size)
+    {
+        return Err(Error::UnknownAlg(format!(
+            "Thumbprint: alg `{}` has inconsistent b64 sizes",
             params.name
         )));
     }
@@ -93,12 +157,105 @@ pub fn compute_symmetric_thumbprint<S: SymmetricAlgorithm>(prv: &[u8]) -> Result
 /// Compile-time invariants enforced by construction:
 /// - `SymmetricKey<S>` has **no `pub` field**, making it impossible to attach
 ///   a public key to a symmetric key at compile time.
-/// - Every constructor enforces compile-time const assertions that
-///   `S::PARAMS.is_symmetric`, `S::PARAMS.pub_size == 0`,
-///   `S::PARAMS.prv_size >= MIN_SYM_PRV_SIZE` (`16` bytes), and
-///   `S::PARAMS.sig_size > 0`.
+/// - Every constructor enforces compile-time const assertions validating
+///   `S::PARAMS` (non-empty valid Coz `alg` name without `':'`, `"coz"`, or
+///   `"Unknown*"`; `AlgUse::Sig`; `is_symmetric`; `pub_size == 0`; no curve;
+///   `prv_size >= MIN_SYM_PRV_SIZE`; positive `sig_size`/`hash_size`;
+///   consistency with `S::Hash::PARAMS`; and exact `*_b64` encoded lengths).
 /// - Secret key bytes (`prv`) are wrapped in [`Zeroizing`] and wiped on drop;
 ///   [`Debug`] redacts `prv`.
+///
+/// # Examples
+///
+/// Constructing a valid custom symmetric algorithm succeeds:
+///
+/// ```
+/// use coz_rs::alg::{
+///     AlgParams, FamAlg, GenAlg, HashAlgorithm, HmacHashAlgorithm, SymmetricAlgorithm,
+/// };
+/// use coz_rs::symmetric::SymmetricKey;
+///
+/// struct DummyHash;
+/// impl HashAlgorithm for DummyHash {
+///     const PARAMS: AlgParams = AlgParams::hash("DHash", GenAlg::Sha2, FamAlg::Sha, 32);
+///     fn hash(_: &[u8]) -> Vec<u8> { vec![0u8; 32] }
+/// }
+/// impl HmacHashAlgorithm for DummyHash {
+///     fn hmac(_: &[u8], _: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![0u8; 32]) }
+/// }
+///
+/// struct ValidSym;
+/// impl SymmetricAlgorithm for ValidSym {
+///     const PARAMS: AlgParams =
+///         AlgParams::symmetric("HS-OK", GenAlg::Hmac, FamAlg::Symmetric, "DHash", 32, 32, 32);
+///     type Hash = DummyHash;
+///     fn sign(_: &[u8], _: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![0u8; 32]) }
+///     fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool { true }
+/// }
+///
+/// let key = SymmetricKey::<ValidSym>::from_bytes([0x11u8; 32]).unwrap();
+/// assert_eq!(key.algorithm(), "HS-OK");
+/// ```
+///
+/// Attempting to construct a [`SymmetricKey`] with `prv_size < 16` fails to
+/// compile:
+///
+/// ```compile_fail
+/// use coz_rs::alg::{
+///     AlgParams, FamAlg, GenAlg, HashAlgorithm, HmacHashAlgorithm, SymmetricAlgorithm,
+/// };
+/// use coz_rs::symmetric::SymmetricKey;
+///
+/// struct DummyHash;
+/// impl HashAlgorithm for DummyHash {
+///     const PARAMS: AlgParams = AlgParams::hash("DHash", GenAlg::Sha2, FamAlg::Sha, 32);
+///     fn hash(_: &[u8]) -> Vec<u8> { vec![0u8; 32] }
+/// }
+/// impl HmacHashAlgorithm for DummyHash {
+///     fn hmac(_: &[u8], _: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![0u8; 32]) }
+/// }
+///
+/// struct TooShortPrv;
+/// impl SymmetricAlgorithm for TooShortPrv {
+///     const PARAMS: AlgParams =
+///         AlgParams::symmetric("HS-SHORT", GenAlg::Hmac, FamAlg::Symmetric, "DHash", 32, 15, 32);
+///     type Hash = DummyHash;
+///     fn sign(_: &[u8], _: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![0u8; 32]) }
+///     fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool { false }
+/// }
+///
+/// let _ = SymmetricKey::<TooShortPrv>::from_bytes([0u8; 15]);
+/// ```
+///
+/// Attempting to construct a [`SymmetricKey`] whose `alg` name contains `':'`
+/// also fails to compile:
+///
+/// ```compile_fail
+/// use coz_rs::alg::{
+///     AlgParams, FamAlg, GenAlg, HashAlgorithm, HmacHashAlgorithm, SymmetricAlgorithm,
+/// };
+/// use coz_rs::symmetric::SymmetricKey;
+///
+/// struct DummyHash;
+/// impl HashAlgorithm for DummyHash {
+///     const PARAMS: AlgParams = AlgParams::hash("DHash", GenAlg::Sha2, FamAlg::Sha, 32);
+///     fn hash(_: &[u8]) -> Vec<u8> { vec![0u8; 32] }
+/// }
+/// impl HmacHashAlgorithm for DummyHash {
+///     fn hmac(_: &[u8], _: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![0u8; 32]) }
+/// }
+///
+/// struct ColonName;
+/// impl SymmetricAlgorithm for ColonName {
+///     const PARAMS: AlgParams =
+///         AlgParams::symmetric("HS:256", GenAlg::Hmac, FamAlg::Symmetric, "DHash", 32, 32, 32);
+///     type Hash = DummyHash;
+///     fn sign(_: &[u8], _: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![0u8; 32]) }
+///     fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool { false }
+/// }
+///
+/// let _ = SymmetricKey::<ColonName>::from_bytes([0u8; 32]);
+/// ```
 pub struct SymmetricKey<S: SymmetricAlgorithm> {
     prv: Zeroizing<Vec<u8>>,
     tmb: Thumbprint,
@@ -126,17 +283,54 @@ impl<S: SymmetricAlgorithm> fmt::Debug for SymmetricKey<S> {
 impl<S: SymmetricAlgorithm> SymmetricKey<S> {
     /// Compile-time invariant check enforced by every constructor.
     const VALID_PARAMS: () = {
+        let p = S::PARAMS;
+        let name = p.name.as_bytes();
+        assert!(!name.is_empty(), "SymmetricKey requires non-empty alg name");
         assert!(
-            S::PARAMS.is_symmetric && S::PARAMS.pub_size == 0 && S::PARAMS.pub_size_b64 == 0,
+            !const_bytes_contains(name, b':'),
+            "SymmetricKey alg name must not contain ':'"
+        );
+        assert!(
+            !const_bytes_eq(name, b"coz"),
+            "SymmetricKey alg name must not be reserved \"coz\""
+        );
+        assert!(
+            !const_bytes_starts_with(name, b"Unknown"),
+            "SymmetricKey alg name must not start with \"Unknown\""
+        );
+        assert!(
+            matches!(p.use_kind, AlgUse::Sig),
+            "SymmetricKey requires S::PARAMS.use_kind == AlgUse::Sig"
+        );
+        assert!(
+            p.curve.is_none(),
+            "SymmetricKey requires S::PARAMS.curve.is_none()"
+        );
+        assert!(
+            p.is_symmetric && p.pub_size == 0 && p.pub_size_b64 == 0,
             "SymmetricKey requires S::PARAMS.is_symmetric == true and pub_size == 0"
         );
         assert!(
-            S::PARAMS.prv_size >= MIN_SYM_PRV_SIZE,
+            p.prv_size >= MIN_SYM_PRV_SIZE,
             "SymmetricKey requires S::PARAMS.prv_size >= MIN_SYM_PRV_SIZE (16 bytes)"
         );
         assert!(
-            S::PARAMS.sig_size > 0 && S::PARAMS.hash_size > 0,
+            p.sig_size > 0 && p.hash_size > 0,
             "SymmetricKey requires positive sig_size and hash_size"
+        );
+        assert!(
+            const_bytes_eq(p.hash.as_bytes(), S::Hash::PARAMS.name.as_bytes()),
+            "SymmetricKey requires S::PARAMS.hash == S::Hash::PARAMS.name"
+        );
+        assert!(
+            p.hash_size == S::Hash::PARAMS.hash_size,
+            "SymmetricKey requires S::PARAMS.hash_size == S::Hash::PARAMS.hash_size"
+        );
+        assert!(
+            p.hash_size_b64 == b64_encoded_len(p.hash_size)
+                && p.prv_size_b64 == b64_encoded_len(p.prv_size)
+                && p.sig_size_b64 == b64_encoded_len(p.sig_size),
+            "SymmetricKey requires exact b64 encoded lengths in S::PARAMS"
         );
     };
 
@@ -201,9 +395,6 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
     /// Preserves `now`, `rvk`, `tag`, and `typ`.
     pub fn from_wire_key(key: &Key) -> Result<Self> {
         let () = Self::VALID_PARAMS;
-        if key.pub_key.as_deref().is_some_and(|p| !p.is_empty()) {
-            return Err(Error::InvalidKey("symmetric key must not have pub".into()));
-        }
         if let Some(ref alg) = key.alg {
             if alg.is_empty() {
                 return Err(Error::Empty("/alg: must not be empty".into()));
@@ -214,6 +405,9 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
                     pay_alg: alg.clone(),
                 });
             }
+        }
+        if key.pub_key.as_deref().is_some_and(|p| !p.is_empty()) {
+            return Err(Error::InvalidKey("symmetric key must not have pub".into()));
         }
         let Some(ref prv) = key.prv else {
             return Err(Error::InvalidKey(format!(
@@ -572,6 +766,12 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
             buf.extend_from_slice(sig_b64.as_bytes());
             buf.extend_from_slice(br#""}"#);
             let expected_czd = <S::Hash as HashAlgorithm>::hash(&buf);
+            if expected_czd.is_empty() {
+                return Err(Error::UnknownAlg(format!(
+                    "hash `{}` produced an empty digest",
+                    S::Hash::PARAMS.name
+                )));
+            }
             if given_czd.as_bytes() != expected_czd.as_slice() {
                 return Err(Error::CzdMismatch);
             }

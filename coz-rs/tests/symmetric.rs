@@ -11,8 +11,8 @@
 #[cfg(feature = "sha2")]
 mod sha2_suite {
     use coz_rs::alg::{
-        AlgParams, AlgUse, FamAlg, GenAlg, HashAlgorithm, HmacHashAlgorithm, MIN_SYM_PRV_SIZE,
-        Registry, SymmetricAlgorithm,
+        AlgParams, AlgUse, Curve, FamAlg, GenAlg, HashAlgorithm, HmacHashAlgorithm,
+        MIN_SYM_PRV_SIZE, Registry, SymmetricAlgorithm,
     };
     use coz_rs::coz::{Coz, DEFAULT_MAX_RVK_SIZE, Pay};
     use coz_rs::key::{Key, Thumbprint};
@@ -292,6 +292,157 @@ mod sha2_suite {
         }
     }
 
+    struct Utf8NameSym;
+
+    impl SymmetricAlgorithm for Utf8NameSym {
+        const PARAMS: AlgParams = AlgParams::symmetric(
+            "HS256-é",
+            GenAlg::Hmac,
+            FamAlg::Symmetric,
+            "SHA-256",
+            32,
+            32,
+            32,
+        );
+        type Hash = Sha256;
+
+        fn sign(prv: &[u8], cad: &[u8]) -> coz_rs::Result<Vec<u8>> {
+            <Sha256 as HmacHashAlgorithm>::hmac(prv, cad)
+        }
+
+        fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
+            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+        }
+    }
+
+    macro_rules! def_bad_sym {
+        ($ident:ident, $params:expr) => {
+            struct $ident;
+            impl SymmetricAlgorithm for $ident {
+                const PARAMS: AlgParams = $params;
+                type Hash = Sha256;
+
+                fn sign(_prv: &[u8], _cad: &[u8]) -> coz_rs::Result<Vec<u8>> {
+                    Ok(vec![0u8; 32])
+                }
+
+                fn verify(_prv: &[u8], _cad: &[u8], _sig: &[u8]) -> bool {
+                    false
+                }
+            }
+        };
+    }
+
+    def_bad_sym!(
+        EmptyNameSym,
+        AlgParams::symmetric("", GenAlg::Hmac, FamAlg::Symmetric, "SHA-256", 32, 32, 32)
+    );
+    def_bad_sym!(
+        ColonNameSym,
+        AlgParams::symmetric(
+            "HS:256",
+            GenAlg::Hmac,
+            FamAlg::Symmetric,
+            "SHA-256",
+            32,
+            32,
+            32
+        )
+    );
+    def_bad_sym!(
+        CozNameSym,
+        AlgParams::symmetric(
+            "coz",
+            GenAlg::Hmac,
+            FamAlg::Symmetric,
+            "SHA-256",
+            32,
+            32,
+            32
+        )
+    );
+    def_bad_sym!(
+        UnknownPrefixSym,
+        AlgParams::symmetric(
+            "UnknownSym",
+            GenAlg::Hmac,
+            FamAlg::Symmetric,
+            "SHA-256",
+            32,
+            32,
+            32
+        )
+    );
+    def_bad_sym!(
+        MismatchedHashNameSym,
+        AlgParams::symmetric(
+            "HS256-BADHASH",
+            GenAlg::Hmac,
+            FamAlg::Symmetric,
+            "SHA-512",
+            32,
+            32,
+            32
+        )
+    );
+    def_bad_sym!(
+        MismatchedHashSizeSym,
+        AlgParams::symmetric(
+            "HS256-BADHSIZE",
+            GenAlg::Hmac,
+            FamAlg::Symmetric,
+            "SHA-256",
+            64,
+            32,
+            32
+        )
+    );
+    def_bad_sym!(
+        WrongUseSym,
+        AlgParams {
+            use_kind: AlgUse::Hsh,
+            ..AlgParams::symmetric(
+                "HS256-BADUSE",
+                GenAlg::Hmac,
+                FamAlg::Symmetric,
+                "SHA-256",
+                32,
+                32,
+                32
+            )
+        }
+    );
+    def_bad_sym!(
+        WithCurveSym,
+        AlgParams {
+            curve: Some(Curve::P256),
+            ..AlgParams::symmetric(
+                "HS256-CURVE",
+                GenAlg::Hmac,
+                FamAlg::Symmetric,
+                "SHA-256",
+                32,
+                32,
+                32
+            )
+        }
+    );
+    def_bad_sym!(
+        BadB64LenSym,
+        AlgParams {
+            prv_size_b64: 99,
+            ..AlgParams::symmetric(
+                "HS256-BADB64",
+                GenAlg::Hmac,
+                FamAlg::Symmetric,
+                "SHA-256",
+                32,
+                32,
+                32
+            )
+        }
+    );
+
     fn registry_with_sym() -> Registry {
         let mut reg = Registry::standard();
         reg.register_sym::<Hs256>().unwrap();
@@ -399,6 +550,91 @@ mod sha2_suite {
         assert_eq!(
             typed.to_wire_key().thumbprint(&reg).unwrap().as_bytes(),
             expected_mac.as_slice()
+        );
+
+        // Non-ASCII UTF-8 alg name ("HS256-é"): identical thumbprints & sign/verify parity
+        let mut utf8_reg = Registry::standard();
+        utf8_reg.register_sym::<Utf8NameSym>().unwrap();
+        let utf8_expected =
+            <Sha256 as HmacHashAlgorithm>::hmac(&prv, r#"{"alg":"HS256-é"}"#.as_bytes()).unwrap();
+        let utf8_typed = SymmetricKey::<Utf8NameSym>::from_bytes(prv).unwrap();
+        assert_eq!(utf8_typed.thumbprint().as_bytes(), utf8_expected.as_slice());
+        let utf8_wire = utf8_typed.to_wire_key();
+        assert_eq!(
+            utf8_wire.thumbprint(&utf8_reg).unwrap().as_bytes(),
+            utf8_expected.as_slice()
+        );
+        let mut utf8_pay = Pay::new();
+        utf8_pay.alg = Some("HS256-é".into());
+        utf8_pay.tmb = Some(utf8_typed.thumbprint().clone());
+        let utf8_coz = utf8_typed.sign_pay_raw(&utf8_pay).unwrap();
+        assert!(utf8_typed.verify_coz(&utf8_coz).unwrap());
+        assert!(utf8_wire.verify_coz(&utf8_coz, &utf8_reg).unwrap());
+    }
+
+    #[test]
+    fn compute_symmetric_thumbprint_rejects_invalid_alg_names_and_params() {
+        let prv = [0x22u8; 32];
+
+        assert_eq!(
+            compute_symmetric_thumbprint::<EmptyNameSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Empty
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<ColonNameSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<CozNameSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<UnknownPrefixSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<MismatchedHashNameSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<MismatchedHashSizeSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<WrongUseSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<WithCurveSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<NonZeroPubSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            compute_symmetric_thumbprint::<BadB64LenSym>(&prv)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
         );
     }
 
@@ -1143,6 +1379,30 @@ mod sha2_suite {
                 .unwrap_err()
                 .code(),
             ErrorCode::AlgMismatch
+        );
+
+        // Asymmetric wire key (ES256 with BOTH pub and prv) returns AlgMismatch, not Key.
+        let asym_wire = Key {
+            alg: Some("ES256".into()),
+            prv: Some(vec![0x11u8; 32].into()),
+            pub_key: Some(vec![0x22u8; 64]),
+            ..Key::default()
+        };
+        assert_eq!(
+            SymmetricKey::<Hs256>::from_wire_key(&asym_wire)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AlgMismatch
+        );
+
+        // Same-alg symmetric wire key carrying pub still returns ErrorCode::Key.
+        let mut same_alg_with_pub = wire.clone();
+        same_alg_with_pub.pub_key = Some(vec![0x01u8]);
+        assert_eq!(
+            SymmetricKey::<Hs256>::from_wire_key(&same_alg_with_pub)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Key
         );
 
         let mut empty_alg = wire.clone();

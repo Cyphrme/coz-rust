@@ -1,5 +1,6 @@
 [workspace]
 members  = ["coz-cli", "coz-rs"]
+exclude  = ["fuzz"]
 resolver = "3"
 
 [workspace.dependencies]

@@ -41,7 +41,7 @@ std = [
     "p521?/std",
 ]
 sha2 = ["dep:sha2"]
-sha3 = ["dep:sha3"]
+sha3 = ["dep:sha3", "dep:shake"]
 blake3 = ["dep:blake3"]
 ecdsa = ["sha2", "dep:ecdsa", "dep:p256", "dep:p384", "dep:p521"]
 es256k = ["sha2", "dep:ecdsa", "dep:k256"]
@@ -70,6 +70,7 @@ blake3 = { version = "1.8", default-features = false, optional = true }
 hmac   = { version = "0.13", default-features = false, optional = true }
 sha2   = { version = "0.11", default-features = false, optional = true }
 sha3   = { version = "0.12", default-features = false, optional = true }
+shake  = { version = "0.1", default-features = false, optional = true }
 
 # ECDSA curves
 ecdsa = { version = "0.17", default-features = false, features = ["alloc", "digest"], optional = true }

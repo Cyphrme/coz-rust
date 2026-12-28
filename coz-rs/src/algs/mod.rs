@@ -3,11 +3,11 @@
 //! Algorithm families are organized into disjoint submodules behind matching
 //! Cargo feature flags:
 //!
-//! - `hash` (`sha2`, `sha3`, `blake3`): SHA-2, SHA-3, SHAKE, and BLAKE3 hashes
+//! - [`hash`] (`sha2`, `sha3`, `blake3`): SHA-2, SHA-3, SHAKE, and BLAKE3 hashes
 //! - `ecdsa` (`ecdsa`): `ES256`, `ES384`, `ES512`
 //! - `es256k` (`es256k`): `ES256k` (secp256k1)
 //! - `ed25519` (`ed25519`): `Ed25519` and `Ed25519ph` (ZIP-215 verification)
 //! - `bls12_381` (`bls12-381`): `BLS12-381` minimal-signature-size BLS
 //! - `mldsa` (`mldsa`): `MLDSA65-Ed25519` (RFC 10073 post-quantum composite)
-//!
-//! Submodules are populated in subsequent implementation phases.
+
+pub mod hash;

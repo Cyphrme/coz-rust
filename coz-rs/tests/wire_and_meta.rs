@@ -903,44 +903,50 @@ fn pay_serde_round_trip_matches_wire_bytes_and_strict_validation() {
 }
 
 #[test]
-fn pay_extra_and_raw_custom_never_contradict_or_duplicate() {
-    // Updating a key previously inserted into `pay.extra` via `set_custom_raw`
-    // must replace it cleanly without causing a spurious ErrorCode::Duplicate.
+fn pay_custom_fields_preserve_order_and_update_cleanly() {
+    // Updating an existing custom field via `set_custom_raw` replaces it in
+    // place without causing a duplicate error and preserves insertion order
+    // identically in both `std` and `#![no_std]`.
     let mut pay = Pay::new();
     pay.alg = Some("ES256".into());
-    pay.extra.insert("k".into(), serde_json::json!(1));
-    assert!(pay.has_custom("k"));
+    pay.set_custom_value("z", &1).unwrap();
+    pay.set_custom_value("a", &"first").unwrap();
+    assert!(pay.has_custom("z"));
+    assert_eq!(pay.custom_field("z"), Some(b"1".as_slice()));
+    assert_eq!(pay.custom_field("a"), Some(br#""first""#.as_slice()));
 
-    pay.set_custom_raw("k", b"2".to_vec()).unwrap();
-    assert!(pay.has_custom("k"));
-    assert_eq!(pay.custom_field("k"), Some(b"2".as_slice()));
-    assert_eq!(pay.to_json_bytes().unwrap(), br#"{"alg":"ES256","k":2}"#);
+    pay.set_custom_raw("z", b"2".to_vec()).unwrap();
+    assert!(pay.has_custom("z"));
+    assert_eq!(pay.custom_field("z"), Some(b"2".as_slice()));
+    assert_eq!(
+        pay.to_json_bytes().unwrap(),
+        br#"{"alg":"ES256","z":2,"a":"first"}"#
+    );
     assert_eq!(
         serde_json::to_string(&pay).unwrap(),
-        r#"{"alg":"ES256","k":2}"#
+        r#"{"alg":"ES256","z":2,"a":"first"}"#
     );
 
     // PayBuilder::field populates raw_custom so custom_field / has_custom agree
     let mut built = PayBuilder::new()
         .alg("ES256")
         .field("x", serde_json::json!({"a": 1}))
-        .build();
+        .build()
+        .unwrap();
     assert!(built.has_custom("x"));
     assert_eq!(built.custom_field("x"), Some(br#"{"a":1}"#.as_slice()));
     built.set_custom_raw("x", b"99".to_vec()).unwrap();
     assert_eq!(built.to_json_bytes().unwrap(), br#"{"alg":"ES256","x":99}"#);
 
-    // remove_custom removes from extra even when only extra was populated
-    let mut extra_only = Pay::new();
-    extra_only
-        .extra
-        .insert("only".into(), serde_json::json!("v"));
-    assert_eq!(
-        extra_only.remove_custom("only").as_deref(),
-        Some(br#""v""#.as_slice())
-    );
-    assert!(!extra_only.has_custom("only"));
-    assert_eq!(extra_only.to_json_bytes().unwrap(), b"{}");
+    // remove_custom and clear_custom keep has_custom and custom_field in sync
+    assert_eq!(built.remove_custom("x").as_deref(), Some(b"99".as_slice()));
+    assert!(!built.has_custom("x"));
+    assert_eq!(built.custom_field("x"), None);
+    assert_eq!(built.to_json_bytes().unwrap(), br#"{"alg":"ES256"}"#);
+
+    pay.clear_custom();
+    assert!(pay.custom_fields().is_empty());
+    assert_eq!(pay.to_json_bytes().unwrap(), br#"{"alg":"ES256"}"#);
 }
 
 #[cfg(all(feature = "std", feature = "ecdsa"))]

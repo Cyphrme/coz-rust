@@ -134,6 +134,7 @@ pub use coz::{Coz, DEFAULT_MAX_RVK_SIZE, Meta, Pay, PayBuilder};
 pub use digest::{ExternalDigest, parse_digest};
 pub use error::{Error, ErrorCode, Result};
 pub use key::{Key, SigningKey, Thumbprint, VerifyingKey};
+pub use rand_core;
 #[cfg(feature = "std")]
 pub use revoke::revoke;
 pub use revoke::{

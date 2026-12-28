@@ -13,8 +13,6 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "sha2")]
-use sha2::{Digest, Sha256};
 
 use crate::alg::{DynHashAlg, HashAlgorithm, Registry, SigningAlgorithm};
 use crate::b64::{self, NonEmptyB64};
@@ -40,7 +38,7 @@ pub const CZD_CANON: &[&str] = &["cad", "sig"];
 /// This is the hash of the canonical JSON form of `pay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[must_use = "canonical digests should not be discarded"]
-pub struct Cad(#[serde(with = "crate::b64")] Vec<u8>);
+pub struct Cad(#[serde(with = "crate::b64::non_empty")] Vec<u8>);
 
 impl Cad {
     /// Create from raw digest bytes.
@@ -89,7 +87,7 @@ impl AsRef<[u8]> for Cad {
 /// Coz digest (`czd`) — hash of canonical `{"cad":"...","sig":"..."}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[must_use = "coz digests should not be discarded"]
-pub struct Czd(#[serde(with = "crate::b64")] Vec<u8>);
+pub struct Czd(#[serde(with = "crate::b64::non_empty")] Vec<u8>);
 
 impl Czd {
     /// Create from raw digest bytes.
@@ -319,18 +317,14 @@ pub fn czd_for_alg(cad: &Cad, sig: &[u8], alg: &str, registry: &Registry) -> Res
     gen_czd_with_hash(hash, cad.as_bytes(), sig)
 }
 
-/// Compute a hash using SHA-256 (for thumbprints).
-#[cfg(feature = "sha2")]
-pub fn hash_sha256(input: &[u8]) -> Vec<u8> {
-    Sha256::digest(input).to_vec()
-}
-
 // ============================================================================
 // Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
     use crate::ErrorCode;
     use crate::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, Registry};
@@ -466,5 +460,29 @@ mod tests {
     #[test]
     fn golden_czd_canon() {
         assert_eq!(CZD_CANON, &["cad", "sig"]);
+    }
+
+    #[test]
+    fn cad_and_czd_serde_reject_empty() {
+        let cad_err = serde_json::from_str::<Cad>(r#""""#).unwrap_err();
+        assert!(
+            cad_err.to_string().contains("empty"),
+            "unexpected Cad error: {cad_err}"
+        );
+        let czd_err = serde_json::from_str::<Czd>(r#""""#).unwrap_err();
+        assert!(
+            czd_err.to_string().contains("empty"),
+            "unexpected Czd error: {czd_err}"
+        );
+        assert!(serde_json::to_string(&Cad::from_bytes(vec![])).is_err());
+        assert!(serde_json::to_string(&Czd::from_bytes(vec![])).is_err());
+
+        let cad: Cad = serde_json::from_str(r#""AA""#).unwrap();
+        assert_eq!(cad.as_bytes(), &[0]);
+        assert_eq!(serde_json::to_string(&cad).unwrap(), r#""AA""#);
+
+        let czd: Czd = serde_json::from_str(r#""AP8""#).unwrap();
+        assert_eq!(czd.as_bytes(), &[0, 255]);
+        assert_eq!(serde_json::to_string(&czd).unwrap(), r#""AP8""#);
     }
 }

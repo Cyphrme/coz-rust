@@ -466,6 +466,11 @@ proptest! {
                 prop_assert_eq!(err.code(), ErrorCode::Timestamp);
             }
         }
+        if let Ok(ts) = serde_json::from_slice::<Timestamp>(&raw) {
+            let strict = Timestamp::parse_json_bytes(&raw)
+                .expect("serde-accepted Timestamp must also pass parse_json_bytes");
+            prop_assert_eq!(strict, ts);
+        }
     }
 
     #[test]
@@ -1103,17 +1108,26 @@ proptest! {
         raw in "\\PC{0,128}",
     ) {
         let reg = shared_registry();
-        for res in [parse_digest(&raw), reg.parse_digest(&raw)] {
-            match res {
-                Ok(parsed) => {
-                    // Display output always re-parses identically through the same parser.
-                    let s = parsed.to_string();
-                    if let Ok(reparsed) = parse_digest(&s) {
-                        prop_assert_eq!(reparsed, parsed);
-                    }
-                }
-                Err(err) => assert_canonical_code(&err),
+        match parse_digest(&raw) {
+            Ok(parsed) => {
+                // Display output always re-parses identically through parse_digest.
+                let s = parsed.to_string();
+                let reparsed = parse_digest(&s)
+                    .expect("Display output of parse_digest must re-parse via parse_digest");
+                prop_assert_eq!(reparsed, parsed);
             }
+            Err(err) => assert_canonical_code(&err),
+        }
+        match reg.parse_digest(&raw) {
+            Ok(parsed) => {
+                // Display output always re-parses identically through reg.parse_digest.
+                let s = parsed.to_string();
+                let reparsed = reg
+                    .parse_digest(&s)
+                    .expect("Display output of reg.parse_digest must re-parse via reg.parse_digest");
+                prop_assert_eq!(reparsed, parsed);
+            }
+            Err(err) => assert_canonical_code(&err),
         }
     }
 

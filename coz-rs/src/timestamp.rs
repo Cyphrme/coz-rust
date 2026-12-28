@@ -10,7 +10,6 @@
 //! [`ErrorCode::Timestamp`](crate::ErrorCode::Timestamp).
 
 use alloc::format;
-use alloc::string::String;
 use core::fmt;
 use core::str::FromStr;
 
@@ -217,14 +216,13 @@ impl<'de> Deserialize<'de> for Timestamp {
     /// Strictly deserializes canonical non-negative integers in `0..=2^53 - 1`.
     ///
     /// Note that `serde_json` dispatches `-0` via `visit_i64` or `visit_f64`,
-    /// `1.0` and `1e2` via `visit_f64`, and `null` via `visit_unit`. Accepting
-    /// only `visit_u64` (plus `visit_map` for `serde_json`'s
-    /// `arbitrary_precision` number wrapper) rejects all non-canonical forms
-    /// cleanly.
+    /// `1.0` and `1e2` via `visit_f64`, `null` via `visit_unit`, and objects
+    /// via `visit_map`. Accepting only `visit_u64` rejects all non-canonical
+    /// and non-integer JSON forms cleanly.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         struct TimestampVisitor;
 
-        impl<'de> de::Visitor<'de> for TimestampVisitor {
+        impl de::Visitor<'_> for TimestampVisitor {
             type Value = Timestamp;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -236,31 +234,6 @@ impl<'de> Deserialize<'de> for Timestamp {
 
             fn visit_u64<E: de::Error>(self, v: u64) -> core::result::Result<Self::Value, E> {
                 Timestamp::from_u64(v).map_err(E::custom)
-            }
-
-            fn visit_map<A: de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> core::result::Result<Self::Value, A::Error> {
-                const NUMBER_TOKEN: &str = "$serde_json::private::Number";
-
-                let Some(key) = map.next_key::<String>()? else {
-                    return Err(de::Error::custom(
-                        "expected a canonical non-negative integer",
-                    ));
-                };
-                if key != NUMBER_TOKEN {
-                    return Err(de::Error::custom(
-                        "expected a canonical non-negative integer",
-                    ));
-                }
-                let raw = map.next_value::<String>()?;
-                if map.next_key::<de::IgnoredAny>()?.is_some() {
-                    return Err(de::Error::custom(
-                        "expected a canonical non-negative integer",
-                    ));
-                }
-                Timestamp::parse_json_bytes(raw.as_bytes()).map_err(de::Error::custom)
             }
         }
 
@@ -374,17 +347,10 @@ mod tests {
     }
 
     #[test]
-    fn arbitrary_precision_map_representation() {
-        // Simulates `serde_json`'s `arbitrary_precision` number encoding.
-        let ok_zero: Timestamp =
-            serde_json::from_str(r#"{"$serde_json::private::Number":"0"}"#).unwrap();
-        assert_eq!(ok_zero, Timestamp::ZERO);
-
-        let ok_max: Timestamp =
-            serde_json::from_str(r#"{"$serde_json::private::Number":"9007199254740991"}"#).unwrap();
-        assert_eq!(ok_max, Timestamp::MAX);
-
+    fn serde_json_rejects_map_representations() {
         for bad in [
+            r#"{"$serde_json::private::Number":"0"}"#,
+            r#"{"$serde_json::private::Number":"9007199254740991"}"#,
             r#"{"$serde_json::private::Number":"-0"}"#,
             r#"{"$serde_json::private::Number":"1.0"}"#,
             r#"{"$serde_json::private::Number":"1e2"}"#,
@@ -396,7 +362,14 @@ mod tests {
         ] {
             assert!(
                 serde_json::from_str::<Timestamp>(bad).is_err(),
-                "must reject {bad}"
+                "serde_json must reject JSON object {bad}"
+            );
+            assert_eq!(
+                Timestamp::parse_json_bytes(bad.as_bytes())
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Timestamp,
+                "parse_json_bytes must reject JSON object {bad}"
             );
         }
     }

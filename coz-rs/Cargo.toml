@@ -26,7 +26,6 @@ full = ["default", "bls12-381"]
 std = [
     "dep:getrandom",
     "getrandom?/std",
-    "indexmap/std",
     "serde/std",
     "serde_json/std",
     "thiserror/std",
@@ -53,7 +52,6 @@ symmetric = ["dep:hmac"]
 [dependencies]
 # Serialization (no_std + alloc capable)
 base64ct   = { workspace = true }
-indexmap   = { version = "2", default-features = false, features = ["serde"] }
 serde      = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc", "raw_value"] }
 

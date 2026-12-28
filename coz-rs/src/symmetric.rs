@@ -36,45 +36,6 @@ use crate::key::{Key, Thumbprint};
 use crate::raw;
 use crate::timestamp::Timestamp;
 
-const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-const fn const_bytes_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
-    if haystack.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        if haystack[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-const fn const_bytes_contains(haystack: &[u8], needle: u8) -> bool {
-    let mut i = 0;
-    while i < haystack.len() {
-        if haystack[i] == needle {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Compute the Coz 1.0 symmetric key thumbprint: `HMAC(prv, {"alg":"<alg>"})`.
 ///
 /// Uses `S::Hash::hmac` over the canonical JSON object `{"alg":<quoted_name>}`,
@@ -282,57 +243,7 @@ impl<S: SymmetricAlgorithm> fmt::Debug for SymmetricKey<S> {
 
 impl<S: SymmetricAlgorithm> SymmetricKey<S> {
     /// Compile-time invariant check enforced by every constructor.
-    const VALID_PARAMS: () = {
-        let p = S::PARAMS;
-        let name = p.name.as_bytes();
-        assert!(!name.is_empty(), "SymmetricKey requires non-empty alg name");
-        assert!(
-            !const_bytes_contains(name, b':'),
-            "SymmetricKey alg name must not contain ':'"
-        );
-        assert!(
-            !const_bytes_eq(name, b"coz"),
-            "SymmetricKey alg name must not be reserved \"coz\""
-        );
-        assert!(
-            !const_bytes_starts_with(name, b"Unknown"),
-            "SymmetricKey alg name must not start with \"Unknown\""
-        );
-        assert!(
-            matches!(p.use_kind, AlgUse::Sig),
-            "SymmetricKey requires S::PARAMS.use_kind == AlgUse::Sig"
-        );
-        assert!(
-            p.curve.is_none(),
-            "SymmetricKey requires S::PARAMS.curve.is_none()"
-        );
-        assert!(
-            p.is_symmetric && p.pub_size == 0 && p.pub_size_b64 == 0,
-            "SymmetricKey requires S::PARAMS.is_symmetric == true and pub_size == 0"
-        );
-        assert!(
-            p.prv_size >= MIN_SYM_PRV_SIZE,
-            "SymmetricKey requires S::PARAMS.prv_size >= MIN_SYM_PRV_SIZE (16 bytes)"
-        );
-        assert!(
-            p.sig_size > 0 && p.hash_size > 0,
-            "SymmetricKey requires positive sig_size and hash_size"
-        );
-        assert!(
-            const_bytes_eq(p.hash.as_bytes(), S::Hash::PARAMS.name.as_bytes()),
-            "SymmetricKey requires S::PARAMS.hash == S::Hash::PARAMS.name"
-        );
-        assert!(
-            p.hash_size == S::Hash::PARAMS.hash_size,
-            "SymmetricKey requires S::PARAMS.hash_size == S::Hash::PARAMS.hash_size"
-        );
-        assert!(
-            p.hash_size_b64 == b64_encoded_len(p.hash_size)
-                && p.prv_size_b64 == b64_encoded_len(p.prv_size)
-                && p.sig_size_b64 == b64_encoded_len(p.sig_size),
-            "SymmetricKey requires exact b64 encoded lengths in S::PARAMS"
-        );
-    };
+    const VALID_PARAMS: () = crate::alg::assert_valid_sym_params(S::PARAMS, S::Hash::PARAMS);
 
     /// Generate a new random symmetric key using a caller-provided [`CryptoRng`].
     ///

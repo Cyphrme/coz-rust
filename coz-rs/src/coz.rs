@@ -16,13 +16,12 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-#[cfg(feature = "std")]
-use indexmap::IndexMap;
 use rand_core::{CryptoRng, Rng};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use zeroize::Zeroizing;
 
 use crate::alg::{Registry, SigningAlgorithm};
 use crate::b64::NonEmptyB64;
@@ -35,21 +34,6 @@ use crate::timestamp::Timestamp;
 /// Default maximum byte length for a revoke payload (`rvk > 0`), matching
 /// Coz 1.0's `MaxRvkSize = 2048`. Pass `0` to disable the limit.
 pub const DEFAULT_MAX_RVK_SIZE: usize = 2048;
-
-#[cfg(feature = "std")]
-type ExtraMap = IndexMap<String, Value>;
-#[cfg(not(feature = "std"))]
-type ExtraMap = alloc::collections::BTreeMap<String, Value>;
-
-#[cfg(feature = "std")]
-fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
-    m.shift_remove(key)
-}
-
-#[cfg(not(feature = "std"))]
-fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
-    m.remove(key)
-}
 
 // ============================================================================
 // Pay - Payload
@@ -66,7 +50,7 @@ fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
 /// Calling [`Pay::to_json_bytes`] preserves the original order of surviving
 /// fields and appends any fields added after parsing (Go PR #196), without
 /// HTML-escaping `<`, `>`, or `&`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Pay {
     /// Algorithm name (e.g., `"ES256"`).
     pub alg: Option<String>,
@@ -88,10 +72,6 @@ pub struct Pay {
 
     /// Bare `b64ut` digest of external content.
     pub dig: Option<Vec<u8>>,
-
-    /// Additional custom fields (legacy map; prefer [`Pay::set_custom_raw`] /
-    /// [`Pay::set_custom_value`]).
-    pub extra: ExtraMap,
 
     /// Order-preserving raw compacted JSON bytes for custom fields (`#![no_std]`).
     raw_custom: Vec<(String, Vec<u8>)>,
@@ -170,11 +150,10 @@ impl Pay {
         &self.raw_custom
     }
 
-    /// Return `true` if a custom field with `name` is present (in either raw
-    /// custom storage or legacy `extra`).
+    /// Return `true` if a custom field with `name` is present.
     #[must_use]
     pub fn has_custom(&self, name: &str) -> bool {
-        self.raw_custom.iter().any(|(k, _)| k == name) || self.extra.contains_key(name)
+        self.raw_custom.iter().any(|(k, _)| k == name)
     }
 
     /// Look up the raw compacted JSON bytes of a custom field by name.
@@ -190,12 +169,10 @@ impl Pay {
     ///
     /// Validates and compacts `raw_json` (enforcing UTF-8, RFC 8259 syntax,
     /// no lone surrogates, and no nested duplicates) while preserving exact
-    /// value spellings. Removes any colliding key from legacy `extra` so
-    /// updating an existing custom field never causes a duplicate error.
+    /// value spellings.
     pub fn set_custom_raw(&mut self, name: impl Into<String>, raw_json: Vec<u8>) -> Result<()> {
         let compacted = raw::compact_value(&raw_json)?;
         let name = name.into();
-        let _ = map_remove(&mut self.extra, &name);
         if let Some((_, existing)) = self.raw_custom.iter_mut().find(|(k, _)| *k == name) {
             *existing = compacted;
         } else {
@@ -215,20 +192,15 @@ impl Pay {
         self.set_custom_raw(name, raw_json)
     }
 
-    /// Remove a custom field by name (from raw custom storage and legacy
-    /// `extra`).
+    /// Remove a custom field by name, returning its raw compacted JSON bytes.
     pub fn remove_custom(&mut self, name: &str) -> Option<Vec<u8>> {
-        let removed_extra = map_remove(&mut self.extra, name);
-        if let Some(pos) = self.raw_custom.iter().position(|(k, _)| k == name) {
-            return Some(self.raw_custom.remove(pos).1);
-        }
-        removed_extra.and_then(|v| serde_json::to_vec(&v).ok())
+        let pos = self.raw_custom.iter().position(|(k, _)| k == name)?;
+        Some(self.raw_custom.remove(pos).1)
     }
 
-    /// Remove all custom fields (both raw custom storage and legacy `extra`).
+    /// Remove all custom fields.
     pub fn clear_custom(&mut self) {
         self.raw_custom.clear();
-        self.extra.clear();
     }
 
     /// Strictly parse a Coz 1.0 `pay` JSON object using [`DEFAULT_MAX_RVK_SIZE`]
@@ -376,13 +348,6 @@ impl Pay {
         // Order-preserving raw custom fields (validating each raw JSON value).
         for (name, raw_val) in &self.raw_custom {
             let compacted = raw::compact_value(raw_val)?;
-            push_unique(name.clone(), compacted)?;
-        }
-
-        // Legacy `extra` custom fields, if any were inserted directly via `.extra`.
-        for (name, val) in &self.extra {
-            let serialized = serde_json::to_vec(val)?;
-            let compacted = raw::compact_value(&serialized)?;
             push_unique(name.clone(), compacted)?;
         }
 
@@ -573,18 +538,18 @@ impl Coz {
     /// - `key`: `null` -> `Type`, non-object -> `NotObject`, object ->
     ///   parsed and validated via [`Key::from_json_bytes`] against `registry`
     pub fn from_json_bytes(input: &[u8], registry: &Registry) -> Result<Self> {
-        let members = raw::members(input)?;
+        let members = raw::zeroizing_members(input)?;
         let mut coz = Self::default();
         let mut pay_not_object = false;
 
-        for m in members {
+        for m in members.as_slice() {
             match m.name.as_str() {
                 "pay" => {
                     if m.value.first() != Some(&b'{') {
                         pay_not_object = true;
                     } else {
                         let raw_slice = input
-                            .get(m.raw_range)
+                            .get(m.raw_range.clone())
                             .ok_or_else(|| Error::Canonicalization("invalid pay range".into()))?;
                         coz.pay = Some(raw_slice.to_vec());
                     }
@@ -661,7 +626,7 @@ impl Coz {
             out.extend_from_slice(&compacted);
         }
         if let Some(ref key) = self.key {
-            let key_bytes = key.to_json_bytes()?;
+            let key_bytes = Zeroizing::new(key.to_json_bytes()?);
             write_key(&mut out, "key");
             out.extend_from_slice(&key_bytes);
         }
@@ -787,6 +752,7 @@ impl Coz {
 #[must_use = "builders do nothing unless you call .build() or .sign()"]
 pub struct PayBuilder {
     pay: Pay,
+    err: Option<Error>,
 }
 
 impl PayBuilder {
@@ -838,14 +804,36 @@ impl PayBuilder {
     }
 
     /// Set a custom field.
+    ///
+    /// Any validation error (such as excessive JSON nesting depth) is recorded
+    /// and returned by [`PayBuilder::build`], [`PayBuilder::sign`], or
+    /// [`PayBuilder::sign_with_rng`].
     pub fn field(mut self, key: impl Into<String>, value: Value) -> Self {
-        let _ = self.pay.set_custom_value(key, &value);
+        if self.err.is_none() {
+            if let Err(err) = self.pay.set_custom_value(key, &value) {
+                self.err = Some(err);
+            }
+        }
         self
     }
 
-    /// Build the payload.
-    pub fn build(self) -> Pay {
-        self.pay
+    /// Set a custom field from any [`Serialize`] value, returning any
+    /// validation error immediately.
+    pub fn try_field<T: Serialize>(mut self, key: impl Into<String>, value: &T) -> Result<Self> {
+        if let Some(err) = self.err.take() {
+            return Err(err);
+        }
+        self.pay.set_custom_value(key, value)?;
+        Ok(self)
+    }
+
+    /// Build the payload, surfacing any custom-field validation error recorded
+    /// by [`PayBuilder::field`].
+    pub fn build(self) -> Result<Pay> {
+        if let Some(err) = self.err {
+            return Err(err);
+        }
+        Ok(self.pay)
     }
 
     /// Build and sign the payload with `key` using `rng`, populating `alg` and
@@ -855,6 +843,9 @@ impl PayBuilder {
         key: &SigningKey<A>,
         rng: &mut R,
     ) -> Result<Coz> {
+        if let Some(err) = self.err {
+            return Err(err);
+        }
         self.pay.alg = Some(String::from(A::PARAMS.name));
         self.pay.tmb = Some(key.thumbprint().clone());
         key.sign_pay_raw_with_rng(&self.pay, rng)
@@ -864,6 +855,9 @@ impl PayBuilder {
     /// `alg` and `tmb` from `key`.
     #[cfg(feature = "std")]
     pub fn sign<A: SigningAlgorithm>(mut self, key: &SigningKey<A>) -> Result<Coz> {
+        if let Some(err) = self.err {
+            return Err(err);
+        }
         self.pay.alg = Some(String::from(A::PARAMS.name));
         self.pay.tmb = Some(key.thumbprint().clone());
         key.sign_pay_raw(&self.pay)
@@ -884,7 +878,8 @@ mod tests {
         let pay = PayBuilder::new()
             .msg("Hello, Coz!")
             .typ("example/hello")
-            .build();
+            .build()
+            .unwrap();
 
         assert_eq!(pay.msg, Some("Hello, Coz!".to_string()));
         assert_eq!(pay.typ, Some("example/hello".to_string()));
@@ -892,7 +887,7 @@ mod tests {
 
     #[test]
     fn pay_serialize() {
-        let pay = PayBuilder::new().msg("test").alg("ES256").build();
+        let pay = PayBuilder::new().msg("test").alg("ES256").build().unwrap();
 
         let json = serde_json::to_string(&pay).unwrap();
         assert!(json.contains("\"msg\":\"test\""));
@@ -904,10 +899,41 @@ mod tests {
         let pay = PayBuilder::new()
             .msg("test")
             .field("custom", Value::String("value".to_string()))
-            .build();
+            .build()
+            .unwrap();
 
         let json = serde_json::to_string(&pay).unwrap();
         assert!(json.contains("\"custom\":\"value\""));
+    }
+
+    #[test]
+    fn pay_builder_field_surfaces_validation_errors() {
+        // Nesting beyond MAX_JSON_DEPTH (128) must NOT be silently dropped.
+        let mut deep = Value::Null;
+        for _ in 0..140 {
+            deep = Value::Array(alloc::vec![deep]);
+        }
+
+        let err = PayBuilder::new()
+            .msg("hello")
+            .field("deep", deep.clone())
+            .build()
+            .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::Json);
+
+        let key = SigningKey::<ES256>::generate().unwrap();
+        let sign_err = PayBuilder::new()
+            .msg("hello")
+            .field("deep", deep.clone())
+            .sign(&key)
+            .unwrap_err();
+        assert_eq!(sign_err.code(), crate::ErrorCode::Json);
+
+        let try_err = PayBuilder::new()
+            .msg("hello")
+            .try_field("deep", &deep)
+            .unwrap_err();
+        assert_eq!(try_err.code(), crate::ErrorCode::Json);
     }
 
     #[test]
@@ -1020,17 +1046,17 @@ mod tests {
 
     #[test]
     fn timestamp_boundary_values() {
-        let pay_zero = PayBuilder::new().now(0).build();
+        let pay_zero = PayBuilder::new().now(0).build().unwrap();
         assert_eq!(pay_zero.now, Some(0));
 
-        let pay_one = PayBuilder::new().now(1).build();
+        let pay_one = PayBuilder::new().now(1).build().unwrap();
         assert_eq!(pay_one.now, Some(1));
 
         let max_safe = 9_007_199_254_740_991_i64;
-        let pay_max = PayBuilder::new().now(max_safe).build();
+        let pay_max = PayBuilder::new().now(max_safe).build().unwrap();
         assert_eq!(pay_max.now, Some(max_safe));
 
-        let pay_neg = PayBuilder::new().now(-1).build();
+        let pay_neg = PayBuilder::new().now(-1).build().unwrap();
         assert_eq!(pay_neg.now, Some(-1));
     }
 }

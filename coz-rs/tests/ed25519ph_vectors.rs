@@ -12,13 +12,17 @@ use std::convert::Infallible;
 use coz_rs::algs::ed25519::{Ed25519, Ed25519ph};
 use coz_rs::algs::hash::Sha512;
 use coz_rs::{
-    AlgUse, Coz, Curve, ErrorCode, FamAlg, GenAlg, Key, NonEmptyB64, Pay, Registry, SigAlg,
-    SigningAlgorithm, SigningKey, Timestamp, VerifyingKey, b64,
+    AlgUse, Coz, Curve, ErrorCode, FamAlg, GenAlg, HashAlgorithm, Key, NonEmptyB64, Pay, Registry,
+    SigAlg, SigningAlgorithm, SigningKey, Timestamp, VerifyingKey, b64,
 };
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
 use proptest::prelude::*;
 use rand_core::{TryCryptoRng, TryRng};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sha2::Digest as _;
 use zeroize::Zeroizing;
 
 const VECTORS_JSON: &str = include_str!("fixtures/vectors.json");
@@ -108,6 +112,20 @@ fn add_l_le(s: &[u8]) -> [u8; 32] {
     }
     assert_eq!(carry, 0, "S + L must not overflow 256 bits for S < L");
     out
+}
+
+/// Compute the RFC 8032 `Ed25519ph` challenge scalar
+/// `k = SHA-512(dom2(1, "") || R || A || SHA-512(cad)) mod L` over the exact
+/// raw wire bytes `r_bytes` and `a_bytes`.
+fn ed25519ph_challenge(r_bytes: &[u8; 32], a_bytes: &[u8; 32], cad: &[u8]) -> Scalar {
+    let ph = sha2::Sha512::digest(cad);
+    let h = sha2::Sha512::new()
+        .chain_update(b"SigEd25519 no Ed25519 collisions")
+        .chain_update([1u8, 0u8])
+        .chain_update(r_bytes)
+        .chain_update(a_bytes)
+        .chain_update(ph);
+    Scalar::from_hash(h)
 }
 
 /// Build a local [`Registry`] with `Ed25519` and `Ed25519ph` (plus `SHA-512`)
@@ -444,6 +462,191 @@ fn zip215_edge_cases_and_malleability() {
                 .unwrap_err()
                 .code(),
             ErrorCode::Key
+        );
+    }
+}
+
+/// Verifies ZIP-215 cofactored acceptance with `S != 0` for mixed-order points
+/// (`A = [a]B + Q_8` and/or `R = [r]B + Q_8'`, `S = (r + k * a) mod L`), where
+/// the cofactorless equation `[S]B = R + [k]A` fails but the cofactored
+/// equation `[8]R = [8]([S]B - [k]A)` holds.
+#[test]
+fn zip215_mixed_order_nonzero_s() {
+    let reg = local_registry();
+    let pay_bytes = br#"{"alg":"Ed25519ph","msg":"zip215-mixed-order-nonzero-s"}"#;
+    let cad = Sha512::hash(pay_bytes);
+
+    let a = Scalar::from(7u64);
+    let r = Scalar::from(13u64);
+    let base_a = EdwardsPoint::mul_base(&a);
+    let base_r = EdwardsPoint::mul_base(&r);
+
+    let q_order2_bytes: [u8; 32] = unhex(SMALL_ORDER_POINTS_HEX[3]).try_into().unwrap();
+    let q_order8_bytes: [u8; 32] = unhex(SMALL_ORDER_POINTS_HEX[2]).try_into().unwrap();
+    let q_order2 = CompressedEdwardsY(q_order2_bytes).decompress().unwrap();
+    let q_order8 = CompressedEdwardsY(q_order8_bytes).decompress().unwrap();
+
+    let cases = [
+        ("mixed A (order 8), prime R", base_a + q_order8, base_r),
+        ("prime A, mixed R (order 2)", base_a, base_r + q_order2),
+        (
+            "mixed A (order 2), mixed R (order 8)",
+            base_a + q_order2,
+            base_r + q_order8,
+        ),
+    ];
+
+    for (label, a_pt, r_pt) in cases {
+        let a_bytes = a_pt.compress().to_bytes();
+        let r_bytes = r_pt.compress().to_bytes();
+        let k = ed25519ph_challenge(&r_bytes, &a_bytes, &cad);
+        let s = r + k * a;
+        assert_ne!(s, Scalar::ZERO, "{label}: S must be non-zero");
+
+        // Confirm cofactorless equation fails (proving cofactor clearing is required).
+        let un_cofactored_diff = (EdwardsPoint::mul_base(&s) - k * a_pt) - r_pt;
+        assert!(
+            !un_cofactored_diff.is_identity(),
+            "{label}: cofactorless equation must fail for mixed-order torsion"
+        );
+        assert!(
+            un_cofactored_diff.mul_by_cofactor().is_identity(),
+            "{label}: cofactored equation must hold"
+        );
+
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r_bytes);
+        sig[32..].copy_from_slice(&s.to_bytes());
+
+        assert!(
+            Ed25519ph::verify(&a_bytes, &cad, &sig),
+            "{label}: Ed25519ph::verify must accept mixed-order ZIP-215 sig"
+        );
+
+        let key_json = format!(r#"{{"alg":"Ed25519ph","pub":"{}"}}"#, b64::encode(&a_bytes));
+        let key = Key::from_json_bytes(key_json.as_bytes(), &reg).unwrap();
+        let coz = Coz {
+            pay: Some(pay_bytes.to_vec()),
+            sig: Some(NonEmptyB64::new(sig.to_vec()).unwrap()),
+            ..Coz::default()
+        };
+        assert!(
+            key.verify_coz(&coz, &reg).unwrap(),
+            "{label}: Key::verify_coz must accept mixed-order ZIP-215 sig"
+        );
+
+        // S + L must still be rejected.
+        let mut sig_s_plus_l = sig;
+        sig_s_plus_l[32..].copy_from_slice(&add_l_le(&sig[32..]));
+        assert!(
+            !Ed25519ph::verify(&a_bytes, &cad, &sig_s_plus_l),
+            "{label}: S + L must be rejected"
+        );
+    }
+}
+
+/// Verifies non-canonical point encodings with `S != 0` where `k` is hashed
+/// over the raw non-canonical wire bytes rather than recompressed canonical
+/// bytes:
+/// - Prime-order `A = [a]B` paired with non-canonical `R` (`y = p + 1`, `y = p`,
+///   and negative-zero sign bit) and `S = k * a mod L != 0`: passes with `k`
+///   over raw `R`, and FAILS if `S` is computed from canonicalized `R` or if
+///   `R` is swapped to canonical bytes (proving a regression that hashes
+///   recompressed bytes would fail).
+/// - Non-canonical `A` paired with prime-order `R = [r]B` and `S = r != 0`.
+#[test]
+fn zip215_non_canonical_raw_hash_nonzero_s() {
+    let reg = local_registry();
+    let pay_bytes = br#"{"alg":"Ed25519ph","msg":"zip215-noncanon-raw-hash"}"#;
+    let cad = Sha512::hash(pay_bytes);
+
+    let a = Scalar::from(7u64);
+    let r = Scalar::from(13u64);
+    let a_prime = EdwardsPoint::mul_base(&a);
+    let r_prime = EdwardsPoint::mul_base(&r);
+    let a_prime_bytes = a_prime.compress().to_bytes();
+    let r_prime_bytes = r_prime.compress().to_bytes();
+
+    let key_prime_json = format!(
+        r#"{{"alg":"Ed25519ph","pub":"{}"}}"#,
+        b64::encode(&a_prime_bytes)
+    );
+    let key_prime = Key::from_json_bytes(key_prime_json.as_bytes(), &reg).unwrap();
+
+    for (idx, nc_hex) in NON_CANONICAL_POINTS_HEX.iter().enumerate() {
+        let nc_bytes: [u8; 32] = unhex(nc_hex).try_into().unwrap();
+        let nc_pt = CompressedEdwardsY(nc_bytes).decompress().unwrap();
+        let canon_bytes = nc_pt.compress().to_bytes();
+        assert_ne!(
+            nc_bytes, canon_bytes,
+            "NC[{idx}] must differ from its canonical compression"
+        );
+
+        // 1. Prime-order A = [a]B, non-canonical R, S = k_raw * a != 0.
+        let k_raw = ed25519ph_challenge(&nc_bytes, &a_prime_bytes, &cad);
+        let k_canon = ed25519ph_challenge(&canon_bytes, &a_prime_bytes, &cad);
+        assert_ne!(
+            k_raw, k_canon,
+            "NC[{idx}]: raw vs canonical R must yield distinct k"
+        );
+
+        let s_raw = k_raw * a;
+        let s_from_canon = k_canon * a;
+        assert_ne!(s_raw, Scalar::ZERO, "NC[{idx}]: S must be non-zero");
+        assert_ne!(s_raw, s_from_canon);
+
+        let mut sig_valid = [0u8; 64];
+        sig_valid[..32].copy_from_slice(&nc_bytes);
+        sig_valid[32..].copy_from_slice(&s_raw.to_bytes());
+        assert!(
+            Ed25519ph::verify(&a_prime_bytes, &cad, &sig_valid),
+            "NC[{idx}]: non-canonical R with S = k_raw * a != 0 must verify"
+        );
+
+        let coz_valid = Coz {
+            pay: Some(pay_bytes.to_vec()),
+            sig: Some(NonEmptyB64::new(sig_valid.to_vec()).unwrap()),
+            ..Coz::default()
+        };
+        assert!(
+            key_prime.verify_coz(&coz_valid, &reg).unwrap(),
+            "NC[{idx}]: Key::verify_coz must accept non-canonical R with S != 0"
+        );
+
+        // Regression guard: if verify hashed recompressed R instead of raw R,
+        // `sig_wrong_k` would erroneously pass and `sig_valid` would fail.
+        let mut sig_wrong_k = [0u8; 64];
+        sig_wrong_k[..32].copy_from_slice(&nc_bytes);
+        sig_wrong_k[32..].copy_from_slice(&s_from_canon.to_bytes());
+        assert!(
+            !Ed25519ph::verify(&a_prime_bytes, &cad, &sig_wrong_k),
+            "NC[{idx}]: S derived from canonicalized R must be rejected"
+        );
+
+        // Replacing non-canonical R bytes with canonical R bytes breaks k.
+        let mut sig_swapped_r = [0u8; 64];
+        sig_swapped_r[..32].copy_from_slice(&canon_bytes);
+        sig_swapped_r[32..].copy_from_slice(&s_raw.to_bytes());
+        assert!(
+            !Ed25519ph::verify(&a_prime_bytes, &cad, &sig_swapped_r),
+            "NC[{idx}]: swapping non-canonical R for canonical R must fail"
+        );
+
+        // 2. Non-canonical A, prime-order R = [r]B, S = r != 0.
+        let mut sig_nc_a = [0u8; 64];
+        sig_nc_a[..32].copy_from_slice(&r_prime_bytes);
+        sig_nc_a[32..].copy_from_slice(&r.to_bytes());
+        assert!(
+            Ed25519ph::verify(&nc_bytes, &cad, &sig_nc_a),
+            "NC[{idx}]: non-canonical A with prime-order R and S = r != 0 must verify"
+        );
+
+        // Perturbing S by +1 breaks `[8]R = [8][S]B`.
+        let mut sig_nc_a_bad_s = sig_nc_a;
+        sig_nc_a_bad_s[32..].copy_from_slice(&(r + Scalar::ONE).to_bytes());
+        assert!(
+            !Ed25519ph::verify(&nc_bytes, &cad, &sig_nc_a_bad_s),
+            "NC[{idx}]: wrong non-zero S with non-canonical A must fail"
         );
     }
 }

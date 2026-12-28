@@ -101,9 +101,11 @@ impl Mldsa65Ed25519 {
         let pq_sig = esk
             .sign_deterministic(&m_prime, LABEL)
             .map_err(|_| Error::InvalidKey(format!("{}: signing failed", Self::PARAMS.name)))?;
-        let ed_sk = ed25519_zebra::SigningKey::try_from(&prv[MLDSA_PRV_SIZE..]).map_err(|_| {
-            Error::InvalidKey(format!("{}: invalid Ed25519 seed", Self::PARAMS.name))
-        })?;
+        let ed_sk = Zeroizing::new(
+            ed25519_zebra::SigningKey::try_from(&prv[MLDSA_PRV_SIZE..]).map_err(|_| {
+                Error::InvalidKey(format!("{}: invalid Ed25519 seed", Self::PARAMS.name))
+            })?,
+        );
         let ed_sig = ed_sk.sign(&m_prime);
 
         let mut sig = Vec::with_capacity(Self::PARAMS.sig_size);
@@ -127,7 +129,7 @@ impl SigningAlgorithm for Mldsa65Ed25519 {
         let ml_sk = ml_dsa::SigningKey::<MlDsa65>::from_seed(&ml_seed);
         let ml_pub = ml_sk.as_ref().encode();
 
-        let ed_sk = ed25519_zebra::SigningKey::from(*ed_seed);
+        let ed_sk = Zeroizing::new(ed25519_zebra::SigningKey::from_bytes(&ed_seed));
         let ed_vk = ed_sk.verification_key();
 
         let mut prv = Vec::with_capacity(Self::PARAMS.prv_size);

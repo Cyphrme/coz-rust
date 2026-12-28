@@ -45,7 +45,7 @@ pub use canon::{
 };
 pub use coz::{Coz, CozJson, Pay, PayBuilder, sign_json, verify_json};
 pub use digest;
-pub use error::{Error, Result};
+pub use error::{Error, ErrorCode, Result};
 pub use key::{
     KeyPair, SigningKey, Thumbprint, VerifyingKey, compute_thumbprint_for_alg,
     signing_key_from_bytes,

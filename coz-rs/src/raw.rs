@@ -17,10 +17,6 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::error::{Error, Result};
-use crate::timestamp::Timestamp;
-
-/// `MAX_SAFE_INTEGER`: `2^53 - 1` (`9_007_199_254_740_991`).
-pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 /// Maximum JSON nesting depth accepted by the scanner (matches `serde_json`).
 const MAX_JSON_DEPTH: usize = 128;
@@ -280,25 +276,6 @@ pub(crate) fn encode_json_string(s: &str, out: &mut Vec<u8>) {
         out.extend_from_slice(tail);
     }
     out.push(b'"');
-}
-
-/// Check the Coz 1.0 range and canonical integer format for a raw `now`/`rvk`
-/// value: a canonical integer in `0..=2^53 - 1`.
-pub(crate) fn check_time(name: &str, value: &[u8]) -> Result<()> {
-    Timestamp::parse_json_bytes(value).map(drop).map_err(|_| {
-        Error::InvalidTimestamp(format!(
-            "`{name}` must be a canonical integer from 0 to {MAX_SAFE_INTEGER}"
-        ))
-    })
-}
-
-/// Check `now` and `rvk` in a raw pay.
-#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
-pub(crate) fn check_pay_times(members: &[Member]) -> Result<()> {
-    members
-        .iter()
-        .filter(|m| m.name == "now" || m.name == "rvk")
-        .try_for_each(|m| check_time(&m.name, &m.value))
 }
 
 fn bad(msg: &str) -> Error {

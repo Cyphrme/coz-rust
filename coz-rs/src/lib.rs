@@ -35,7 +35,6 @@ pub mod error;
 #[cfg(all(test, feature = "ecdsa", feature = "ed25519"))]
 mod golden;
 pub mod key;
-#[allow(dead_code)] // Legacy helpers `check_time`/`check_pay_times` remain in `raw.rs`.
 mod raw;
 pub mod revoke;
 #[cfg(feature = "symmetric")]

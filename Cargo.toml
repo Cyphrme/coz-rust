@@ -1,6 +1,6 @@
 [workspace]
 members  = ["coz-cli", "coz-rs"]
-resolver = "2"
+resolver = "3"
 
 [workspace.dependencies]
 base64ct   = { version = "1", features = ["alloc"] }

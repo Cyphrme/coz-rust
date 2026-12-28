@@ -1,8 +1,18 @@
-//! Coz message types.
+//! Coz message types (`#![no_std]` + `alloc`).
 //!
-//! This module provides [`Pay`] (payload), [`PayBuilder`] for ergonomic
-//! construction, and [`Coz`] for signed messages.
+//! This module provides:
+//! - [`Pay`]: Coz payload with strict Coz 1.0 wire parsing
+//!   ([`Pay::from_json_bytes`], [`Pay::from_json_bytes_with_max_rvk`]),
+//!   byte-preserving `#![no_std]` custom field storage, and round-trip field
+//!   order preservation ([`Pay::to_json_bytes`], Go PR #196).
+//! - [`WireCoz`] and [`Meta`]: Coz 1.0 wire envelope parser and metadata
+//!   calculator ([`WireCoz::from_json_bytes`], [`WireCoz::meta`],
+//!   [`WireCoz::meta_with_alg`]), enforcing all rules in
+//!   `docs/field_validation.md`, Go PR #72, and `MaxRvkSize`.
+//! - Legacy pre-1.0 types ([`PayBuilder`], [`Coz`], [`CozJson`], [`sign_json`],
+//!   [`verify_json`]), retained while downstream callers migrate.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -14,18 +24,107 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::alg::Algorithm;
-use crate::canon::{Cad, Czd, canonical_hash};
-use crate::error::Result;
+use crate::alg::{Algorithm, AnyAlg, DynHashAlg, Registry};
+use crate::b64::{self, NonEmptyB64};
+use crate::canon::{Cad, Czd, canonical_hash, canonical_hash_with_hash, gen_czd_with_hash};
+use crate::error::{Error, Result};
 use crate::key::{SigningKey, Thumbprint, VerifyingKey};
 use crate::raw;
 #[cfg(feature = "std")]
 use crate::strict::StrictMap;
+use crate::timestamp::Timestamp;
+
+/// Default maximum byte length for a revoke payload (`rvk > 0`), matching
+/// Coz 1.0's `MaxRvkSize = 2048`. Pass `0` to disable the limit.
+pub const DEFAULT_MAX_RVK_SIZE: usize = 2048;
 
 #[cfg(feature = "std")]
 type ExtraMap = IndexMap<String, Value>;
 #[cfg(not(feature = "std"))]
 type ExtraMap = alloc::collections::BTreeMap<String, Value>;
+
+#[cfg(not(feature = "std"))]
+struct StrictValue(Value);
+
+#[cfg(not(feature = "std"))]
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+        use alloc::borrow::ToOwned;
+        use core::fmt;
+
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+        use serde_json::{Map, Number};
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> core::result::Result<Self::Value, E> {
+                Ok(StrictValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> core::result::Result<Self::Value, E> {
+                Ok(StrictValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> core::result::Result<Self::Value, E> {
+                Ok(StrictValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> core::result::Result<Self::Value, E> {
+                Number::from_f64(v)
+                    .map(|n| StrictValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> core::result::Result<Self::Value, E> {
+                Ok(StrictValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> core::result::Result<Self::Value, E> {
+                Ok(StrictValue(Value::String(v)))
+            }
+
+            fn visit_unit<E>(self) -> core::result::Result<Self::Value, E> {
+                Ok(StrictValue(Value::Null))
+            }
+
+            fn visit_none<E>(self) -> core::result::Result<Self::Value, E> {
+                Ok(StrictValue(Value::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> core::result::Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(StrictValue(v)) = seq.next_element()? {
+                    out.push(v);
+                }
+                Ok(StrictValue(Value::Array(out)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> core::result::Result<Self::Value, A::Error> {
+                let mut out = Map::new();
+                while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom(format!("duplicate field `{k}`")));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(StrictValue(Value::Object(out)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
 
 #[cfg(not(feature = "std"))]
 struct StrictMap(ExtraMap);
@@ -39,15 +138,17 @@ impl<'de> Deserialize<'de> for StrictMap {
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = StrictMap;
+
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a JSON object")
             }
+
             fn visit_map<A: MapAccess<'de>>(
                 self,
                 mut map: A,
             ) -> core::result::Result<Self::Value, A::Error> {
                 let mut out = ExtraMap::new();
-                while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
                     if out.contains_key(&k) {
                         return Err(de::Error::custom(format!("duplicate field `{k}`")));
                     }
@@ -74,17 +175,24 @@ fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
 // Pay - Payload
 // ============================================================================
 
-/// Standard Coz payload fields.
+/// Standard Coz 1.0 payload (`pay`) with order-preserving custom fields.
 ///
-/// Contains the standard fields (`alg`, `now`, `tmb`, `typ`) plus optional
-/// message (`msg`) and digest (`dig`) fields.
+/// Standard fields appear in Coz's canonical struct order (`alg`, `now`,
+/// `tmb`, `typ`, `rvk`, `msg`, `dig`). When parsed via [`Pay::from_json_bytes`],
+/// the original field order is recorded in [`Pay::can`] and untouched custom
+/// fields retain their exact compacted JSON bytes (preserving big integers,
+/// float/exponent spellings, Unicode escapes, and nested member order).
+///
+/// Calling [`Pay::to_json_bytes`] preserves the original order of surviving
+/// fields and appends any fields added after parsing (Go PR #196), without
+/// HTML-escaping `<`, `>`, or `&`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Pay {
-    /// Algorithm name (e.g., "ES256").
+    /// Algorithm name (e.g., `"ES256"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alg: Option<String>,
 
-    /// Unix timestamp of signature.
+    /// Unix timestamp of signature (`0..=2^53 - 1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub now: Option<i64>,
 
@@ -92,26 +200,34 @@ pub struct Pay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tmb: Option<Thumbprint>,
 
-    /// Application-defined type.
+    /// Application-defined type (empty `""` allowed and distinct from `None`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typ: Option<String>,
 
-    /// Message content.
+    /// Revocation timestamp (`0` is not revoked; `1..=2^53 - 1` revokes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rvk: Option<i64>,
+
+    /// Message content (empty `""` allowed and distinct from `None`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msg: Option<String>,
 
-    /// Digest of external content.
+    /// Bare `b64ut` digest of external content.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(with = "option_b64")]
     pub dig: Option<Vec<u8>>,
 
-    /// Revocation timestamp.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rvk: Option<i64>,
-
-    /// Additional custom fields.
+    /// Additional custom fields populated via legacy `serde` / [`PayBuilder`].
     #[serde(flatten)]
     pub extra: ExtraMap,
+
+    /// Order-preserving raw compacted JSON bytes for custom fields (`#![no_std]`).
+    #[serde(skip)]
+    raw_custom: Vec<(String, Vec<u8>)>,
+
+    /// Original top-level field order recorded by [`Pay::from_json_bytes`].
+    #[serde(skip)]
+    can: Option<Vec<String>>,
 }
 
 /// Helper for optional b64 fields.
@@ -124,7 +240,7 @@ mod option_b64 {
     pub fn serialize<S: Serializer>(
         opt: &Option<Vec<u8>>,
         serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    ) -> core::result::Result<S::Ok, S::Error> {
         match opt {
             Some(bytes) => serializer.serialize_str(&Base64UrlUnpadded::encode_string(bytes)),
             None => serializer.serialize_none(),
@@ -134,7 +250,7 @@ mod option_b64 {
 
 impl<'de> Deserialize<'de> for Pay {
     /// Refuses duplicate members at any depth and `now`/`rvk` outside
-    /// 0..=2^53-1 or not an integer (README).
+    /// `0..=2^53 - 1` or not an integer.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         use serde::de::Error as _;
 
@@ -170,24 +286,666 @@ impl<'de> Deserialize<'de> for Pay {
             now: time(&mut m, "now")?,
             tmb: take(&mut m, "tmb")?,
             typ: take(&mut m, "typ")?,
+            rvk: time(&mut m, "rvk")?,
             msg: take(&mut m, "msg")?,
             dig,
-            rvk: time(&mut m, "rvk")?,
             extra: m,
+            raw_custom: Vec::new(),
+            can: None,
         })
     }
 }
 
 impl Pay {
     /// Create a new empty payload.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Check if this is a revocation payload.
+    /// Check if this payload represents an active revocation
+    /// (`1..=MAX_SAFE_TIMESTAMP`).
+    #[must_use]
     pub fn is_revoke(&self) -> bool {
-        self.rvk.map(|r| r > 0).unwrap_or(false)
+        self.rvk
+            .is_some_and(|r| Timestamp::new(r).is_ok_and(Timestamp::is_revoke))
     }
+
+    /// Return `now` as a validated [`Timestamp`], if set.
+    pub fn now_timestamp(&self) -> Result<Option<Timestamp>> {
+        self.now.map(Timestamp::new).transpose()
+    }
+
+    /// Return `rvk` as a validated [`Timestamp`], if set.
+    pub fn rvk_timestamp(&self) -> Result<Option<Timestamp>> {
+        self.rvk.map(Timestamp::new).transpose()
+    }
+
+    /// Return the top-level field order recorded when parsed via
+    /// [`Pay::from_json_bytes`], if any.
+    #[must_use]
+    pub fn can(&self) -> Option<&[String]> {
+        self.can.as_deref()
+    }
+
+    /// Override or clear the recorded field order used by
+    /// [`Pay::to_json_bytes`].
+    pub fn set_can(&mut self, can: Option<Vec<String>>) {
+        self.can = can;
+    }
+
+    /// Borrow the order-preserving raw custom fields captured from JSON or
+    /// added via [`Pay::set_custom_raw`].
+    #[must_use]
+    pub fn custom_fields(&self) -> &[(String, Vec<u8>)] {
+        &self.raw_custom
+    }
+
+    /// Look up the raw compacted JSON bytes of a custom field by name.
+    #[must_use]
+    pub fn custom_field(&self, name: &str) -> Option<&[u8]> {
+        self.raw_custom
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_slice())
+    }
+
+    /// Insert or update a custom field with raw JSON value bytes.
+    ///
+    /// Validates and compacts `raw_json` (enforcing UTF-8, RFC 8259 syntax,
+    /// no lone surrogates, and no nested duplicates) while preserving exact
+    /// value spellings.
+    pub fn set_custom_raw(&mut self, name: impl Into<String>, raw_json: Vec<u8>) -> Result<()> {
+        let compacted = raw::compact_value(&raw_json)?;
+        let name = name.into();
+        if let Some((_, existing)) = self.raw_custom.iter_mut().find(|(k, _)| *k == name) {
+            *existing = compacted;
+        } else {
+            self.raw_custom.push((name, compacted));
+        }
+        Ok(())
+    }
+
+    /// Serialize `value` to compact JSON and insert/update it as a custom
+    /// field.
+    pub fn set_custom_value<T: Serialize>(
+        &mut self,
+        name: impl Into<String>,
+        value: &T,
+    ) -> Result<()> {
+        let raw_json = serde_json::to_vec(value)?;
+        self.set_custom_raw(name, raw_json)
+    }
+
+    /// Remove a custom field by name (from raw custom storage and legacy
+    /// `extra`).
+    pub fn remove_custom(&mut self, name: &str) -> Option<Vec<u8>> {
+        let _ = map_remove(&mut self.extra, name);
+        let pos = self.raw_custom.iter().position(|(k, _)| k == name)?;
+        Some(self.raw_custom.remove(pos).1)
+    }
+
+    /// Remove all custom fields (both raw custom storage and legacy `extra`).
+    pub fn clear_custom(&mut self) {
+        self.raw_custom.clear();
+        self.extra.clear();
+    }
+
+    /// Strictly parse a Coz 1.0 `pay` JSON object using [`DEFAULT_MAX_RVK_SIZE`]
+    /// (`2048` bytes).
+    ///
+    /// Enforces all Coz 1.0 `pay` field validation rules:
+    /// - Empty input `b""` -> [`ErrorCode::MissingPay`](crate::ErrorCode::MissingPay)
+    /// - Non-object (`null`, `[]`, `1`, `"x"`, `true`) ->
+    ///   [`ErrorCode::NotObject`](crate::ErrorCode::NotObject)
+    /// - Invalid JSON/UTF-8, lone surrogates, or trailing data ->
+    ///   [`ErrorCode::Json`](crate::ErrorCode::Json)
+    /// - Duplicate member names at any depth (including Unicode escapes) ->
+    ///   [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate)
+    /// - Standard fields validated strictly in appearance order (`alg`, `tmb`,
+    ///   `dig`, `typ`, `msg`, `now`, `rvk`)
+    /// - Does **not** require `alg` to be registered or present
+    pub fn from_json_bytes(input: &[u8]) -> Result<Self> {
+        Self::from_json_bytes_with_max_rvk(input, DEFAULT_MAX_RVK_SIZE)
+    }
+
+    /// Strictly parse a Coz 1.0 `pay` JSON object with an explicit
+    /// `max_rvk_size` byte limit (`0` disables the limit).
+    pub fn from_json_bytes_with_max_rvk(input: &[u8], max_rvk_size: usize) -> Result<Self> {
+        Self::parse_internal(input, max_rvk_size, true)
+    }
+
+    fn parse_internal(input: &[u8], max_rvk_size: usize, keep_custom: bool) -> Result<Self> {
+        if input.is_empty() {
+            return Err(Error::MissingPay);
+        }
+        let members = raw::members(input)?;
+        let mut pay = Self::new();
+        let mut names = Vec::with_capacity(members.len());
+
+        for m in members {
+            names.push(m.name.clone());
+            match m.name.as_str() {
+                "alg" => {
+                    let s =
+                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/alg", e))?;
+                    if s.is_empty() {
+                        return Err(Error::Empty("/alg: must not be empty".into()));
+                    }
+                    pay.alg = Some(s);
+                },
+                "now" => {
+                    let ts = Timestamp::parse_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/now", e))?;
+                    pay.now = Some(ts.as_i64());
+                },
+                "tmb" => {
+                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/tmb", e))?;
+                    pay.tmb = Some(Thumbprint::from_bytes(ne.into_bytes()));
+                },
+                "typ" => {
+                    let s =
+                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/typ", e))?;
+                    pay.typ = Some(s);
+                },
+                "rvk" => {
+                    let ts = Timestamp::parse_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/rvk", e))?;
+                    if ts.is_revoke() && max_rvk_size > 0 && input.len() > max_rvk_size {
+                        return Err(Error::RevokeTooLarge {
+                            size: input.len(),
+                            max: max_rvk_size,
+                        });
+                    }
+                    pay.rvk = Some(ts.as_i64());
+                },
+                "msg" => {
+                    let s =
+                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/msg", e))?;
+                    pay.msg = Some(s);
+                },
+                "dig" => {
+                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/dig", e))?;
+                    pay.dig = Some(ne.into_bytes());
+                },
+                _ => {
+                    if keep_custom {
+                        pay.raw_custom.push((m.name, m.value));
+                    }
+                },
+            }
+        }
+
+        pay.can = Some(names);
+        Ok(pay)
+    }
+
+    /// Serialize this payload to strict compact Coz 1.0 JSON bytes.
+    ///
+    /// - Emits `<`, `>`, and `&` literally (never HTML-escaped).
+    /// - Preserves original field order from [`Pay::can`] for surviving fields
+    ///   and appends fields added after unmarshal (standard fields in
+    ///   `alg, now, tmb, typ, rvk, msg, dig` order, then added custom fields),
+    ///   matching Go PR #196.
+    /// - Rejects duplicate names across standard and custom fields with
+    ///   [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate).
+    /// - Rejects empty `alg`/`tmb`/`dig` with
+    ///   [`ErrorCode::Empty`](crate::ErrorCode::Empty) and invalid timestamps
+    ///   with [`ErrorCode::Timestamp`](crate::ErrorCode::Timestamp).
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        let mut push_unique = |name: String, raw_val: Vec<u8>| -> Result<()> {
+            if !seen.insert(name.clone()) {
+                return Err(Error::DuplicateMember(name));
+            }
+            entries.push((name, raw_val));
+            Ok(())
+        };
+
+        // Standard fields in exact Coz 1.0 Pay struct order:
+        // alg, now, tmb, typ, rvk, msg, dig.
+        if let Some(ref alg) = self.alg {
+            if alg.is_empty() {
+                return Err(Error::Empty("/alg: must not be empty".into()));
+            }
+            let mut v = Vec::with_capacity(alg.len() + 2);
+            raw::encode_json_string(alg, &mut v);
+            push_unique(String::from("alg"), v)?;
+        }
+        if let Some(now) = self.now {
+            let ts = Timestamp::new(now)?;
+            push_unique(String::from("now"), ts.to_string().into_bytes())?;
+        }
+        if let Some(ref tmb) = self.tmb {
+            let ne = NonEmptyB64::new(tmb.as_bytes().to_vec())?;
+            let encoded = ne.encode();
+            let mut v = Vec::with_capacity(encoded.len() + 2);
+            raw::encode_json_string(&encoded, &mut v);
+            push_unique(String::from("tmb"), v)?;
+        }
+        if let Some(ref typ) = self.typ {
+            let mut v = Vec::with_capacity(typ.len() + 2);
+            raw::encode_json_string(typ, &mut v);
+            push_unique(String::from("typ"), v)?;
+        }
+        if let Some(rvk) = self.rvk {
+            let ts = Timestamp::new(rvk)?;
+            push_unique(String::from("rvk"), ts.to_string().into_bytes())?;
+        }
+        if let Some(ref msg) = self.msg {
+            let mut v = Vec::with_capacity(msg.len() + 2);
+            raw::encode_json_string(msg, &mut v);
+            push_unique(String::from("msg"), v)?;
+        }
+        if let Some(ref dig) = self.dig {
+            let ne = NonEmptyB64::new(dig.clone())?;
+            let encoded = ne.encode();
+            let mut v = Vec::with_capacity(encoded.len() + 2);
+            raw::encode_json_string(&encoded, &mut v);
+            push_unique(String::from("dig"), v)?;
+        }
+
+        // Order-preserving raw custom fields (validating each raw JSON value).
+        for (name, raw_val) in &self.raw_custom {
+            let compacted = raw::compact_value(raw_val)?;
+            push_unique(name.clone(), compacted)?;
+        }
+
+        // Legacy `extra` custom fields, if any were inserted via PayBuilder or `.extra`.
+        for (name, val) in &self.extra {
+            let serialized = serde_json::to_vec(val)?;
+            let compacted = raw::compact_value(&serialized)?;
+            push_unique(name.clone(), compacted)?;
+        }
+
+        let ordered: Vec<&(String, Vec<u8>)> = if let Some(ref can) = self.can {
+            let mut result = Vec::with_capacity(entries.len());
+            let mut emitted = BTreeSet::new();
+            for k in can {
+                if let Some(entry) = entries.iter().find(|(name, _)| name == k) {
+                    if emitted.insert(entry.0.as_str()) {
+                        result.push(entry);
+                    }
+                }
+            }
+            for entry in &entries {
+                if !emitted.contains(entry.0.as_str()) {
+                    result.push(entry);
+                }
+            }
+            result
+        } else {
+            entries.iter().collect()
+        };
+
+        let mut out = Vec::new();
+        out.push(b'{');
+        for (idx, (name, raw_val)) in ordered.into_iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            raw::encode_json_string(name, &mut out);
+            out.push(b':');
+            out.extend_from_slice(raw_val);
+        }
+        out.push(b'}');
+        Ok(out)
+    }
+
+    /// Wrap this payload into a [`WireCoz`] with only `pay` populated.
+    pub fn to_wire_coz(&self) -> Result<WireCoz> {
+        Ok(WireCoz {
+            pay: Some(self.to_json_bytes()?),
+            ..WireCoz::default()
+        })
+    }
+}
+
+fn with_pointer(ptr: &str, err: Error) -> Error {
+    match err {
+        Error::Type(msg) => Error::Type(format!("{ptr}: {msg}")),
+        Error::Empty(msg) => Error::Empty(format!("{ptr}: {msg}")),
+        Error::InvalidTimestamp(msg) => Error::InvalidTimestamp(format!("{ptr}: {msg}")),
+        other => other,
+    }
+}
+
+// ============================================================================
+// WireCoz & Meta - Coz 1.0 Wire Envelope & Metadata
+// ============================================================================
+
+/// Computed Coz 1.0 metadata produced by [`WireCoz::meta`] or
+/// [`WireCoz::meta_with_alg`].
+#[derive(Debug, Clone)]
+pub struct Meta {
+    /// Top-level field names of `pay` in order of appearance.
+    pub can: Vec<String>,
+    /// Canonical digest (`cad`) of compacted `pay`.
+    pub cad: Cad,
+    /// Coz digest (`czd`) of `{"cad":...,"sig":...}`, present if and only if
+    /// `sig` was set on the [`WireCoz`].
+    pub czd: Option<Czd>,
+    /// Standard Coz fields parsed from `pay`.
+    pub parsed: Pay,
+}
+
+/// Coz 1.0 wire envelope (`{"pay":...,"key":...,"can":...,"cad":...,"sig":...,"czd":...}`).
+///
+/// Enforces all Coz 1.0 wire-level validation rules (`docs/field_validation.md`,
+/// Go PR #72 rejecting wrapped `{"coz":{...}}` as missing `pay`, case-sensitive
+/// field names, strict UTF-8 / no lone surrogates / no duplicates at any depth,
+/// and strict `b64ut` / `Timestamp` validation).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WireCoz {
+    /// Raw JSON object bytes of `pay` (preserving exact input bytes for
+    /// `MaxRvkSize` checks and canonical digest computation).
+    pub pay: Option<Vec<u8>>,
+    /// Raw compacted JSON object bytes of embedded `key`, if present.
+    pub key: Option<Vec<u8>>,
+    /// Top-level field names of `pay`, if present.
+    pub can: Option<Vec<String>>,
+    /// Canonical digest of `pay`, if present.
+    pub cad: Option<NonEmptyB64>,
+    /// Signature over `cad`, if present.
+    pub sig: Option<NonEmptyB64>,
+    /// Coz digest of `{"cad":...,"sig":...}`, if present.
+    pub czd: Option<NonEmptyB64>,
+}
+
+/// Validate standard field types, emptiness, and timestamps of an embedded
+/// Coz 1.0 `key` JSON object per `docs/field_validation.md`.
+///
+/// Cryptographic consistency checks (unknown `alg`, key lengths, point
+/// validity, thumbprint agreement) run separately when `key.alg` is resolved
+/// against a [`Registry`].
+pub fn validate_wire_key_fields(raw_key: &[u8]) -> Result<()> {
+    let members = raw::members(raw_key)?;
+    for m in members {
+        match m.name.as_str() {
+            "alg" => {
+                let s =
+                    raw::decode_json_string(&m.value).map_err(|e| with_pointer("/key/alg", e))?;
+                if s.is_empty() {
+                    return Err(Error::Empty("/key/alg: must not be empty".into()));
+                }
+            },
+            "pub" => {
+                NonEmptyB64::decode_json_bytes(&m.value)
+                    .map_err(|e| with_pointer("/key/pub", e))?;
+            },
+            "prv" => {
+                NonEmptyB64::decode_json_bytes(&m.value)
+                    .map_err(|e| with_pointer("/key/prv", e))?;
+            },
+            "tmb" => {
+                NonEmptyB64::decode_json_bytes(&m.value)
+                    .map_err(|e| with_pointer("/key/tmb", e))?;
+            },
+            "tag" => {
+                raw::decode_json_string(&m.value).map_err(|e| with_pointer("/key/tag", e))?;
+            },
+            "typ" => {
+                raw::decode_json_string(&m.value).map_err(|e| with_pointer("/key/typ", e))?;
+            },
+            "now" => {
+                Timestamp::parse_json_bytes(&m.value).map_err(|e| with_pointer("/key/now", e))?;
+            },
+            "rvk" => {
+                Timestamp::parse_json_bytes(&m.value).map_err(|e| with_pointer("/key/rvk", e))?;
+            },
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
+impl WireCoz {
+    /// Strictly parse a Coz 1.0 wire envelope from JSON bytes.
+    ///
+    /// - Non-object top-level JSON (`null`, `[]`, `5`, `"x"`, `true`) ->
+    ///   [`ErrorCode::NotObject`](crate::ErrorCode::NotObject)
+    /// - Invalid UTF-8, syntax error, lone surrogate, empty input, or trailing
+    ///   data -> [`ErrorCode::Json`](crate::ErrorCode::Json)
+    /// - Duplicate member name at any depth ->
+    ///   [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate)
+    /// - Unknown top-level fields (including `"coz"` wrapper per Go PR #72,
+    ///   or wrong-case `"Pay"`/`"SIG"`) are ignored at unmarshal time
+    /// - `pay` non-object (`null`, `"x"`, `5`, `[]`, `true`) ->
+    ///   [`ErrorCode::NotObject`](crate::ErrorCode::NotObject)
+    /// - `can` `null`, non-array, or element not a string ->
+    ///   [`ErrorCode::Type`](crate::ErrorCode::Type) (`[]` accepted)
+    /// - `cad`, `sig`, `czd`: `NonEmptyB64` (`Type` / `Empty`; missing allowed)
+    /// - `key`: `null` -> `Type`, non-object -> `NotObject`, object ->
+    ///   validated via [`validate_wire_key_fields`]
+    pub fn from_json_bytes(input: &[u8]) -> Result<Self> {
+        let members = raw::members(input)?;
+        let mut coz = Self::default();
+        let mut pay_not_object = false;
+
+        for m in members {
+            match m.name.as_str() {
+                "pay" => {
+                    if m.value.first() != Some(&b'{') {
+                        pay_not_object = true;
+                    } else {
+                        let raw_slice = input
+                            .get(m.raw_range)
+                            .ok_or_else(|| Error::Canonicalization("invalid pay range".into()))?;
+                        coz.pay = Some(raw_slice.to_vec());
+                    }
+                },
+                "key" => {
+                    if m.value == b"null" {
+                        return Err(Error::Type("/key: must not be null".into()));
+                    }
+                    if m.value.first() != Some(&b'{') {
+                        return Err(Error::NotObject("/key: must be an object".into()));
+                    }
+                    validate_wire_key_fields(&m.value)?;
+                    coz.key = Some(m.value);
+                },
+                "can" => {
+                    let can = raw::decode_json_string_array(&m.value)
+                        .map_err(|e| with_pointer("/can", e))?;
+                    coz.can = Some(can);
+                },
+                "cad" => {
+                    let cad = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/cad", e))?;
+                    coz.cad = Some(cad);
+                },
+                "sig" => {
+                    let sig = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/sig", e))?;
+                    coz.sig = Some(sig);
+                },
+                "czd" => {
+                    let czd = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/czd", e))?;
+                    coz.czd = Some(czd);
+                },
+                // Unknown top-level fields (including `"coz"` wrapper per PR #72
+                // and wrong-case `"Pay"`/`"SIG"`) are ignored at unmarshal time.
+                _ => {},
+            }
+        }
+
+        if pay_not_object {
+            return Err(Error::NotObject("/pay: must be an object".into()));
+        }
+
+        Ok(coz)
+    }
+
+    /// Serialize this wire envelope to compact Coz 1.0 JSON bytes in canonical
+    /// `Coz` field order (`pay`, `key`, `can`, `cad`, `sig`, `czd`), without
+    /// escaping `<`, `>`, or `&`.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.push(b'{');
+        let mut first = true;
+
+        let mut write_key = |out: &mut Vec<u8>, name: &str| {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            raw::encode_json_string(name, out);
+            out.push(b':');
+        };
+
+        if let Some(ref pay) = self.pay {
+            let compacted = raw::compact_object(pay)?;
+            write_key(&mut out, "pay");
+            out.extend_from_slice(&compacted);
+        }
+        if let Some(ref key) = self.key {
+            validate_wire_key_fields(key)?;
+            let compacted = raw::compact_object(key)?;
+            write_key(&mut out, "key");
+            out.extend_from_slice(&compacted);
+        }
+        if let Some(ref can) = self.can {
+            write_key(&mut out, "can");
+            out.push(b'[');
+            for (idx, item) in can.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                raw::encode_json_string(item, &mut out);
+            }
+            out.push(b']');
+        }
+        if let Some(ref cad) = self.cad {
+            write_key(&mut out, "cad");
+            raw::encode_json_string(&cad.encode(), &mut out);
+        }
+        if let Some(ref sig) = self.sig {
+            write_key(&mut out, "sig");
+            raw::encode_json_string(&sig.encode(), &mut out);
+        }
+        if let Some(ref czd) = self.czd {
+            write_key(&mut out, "czd");
+            raw::encode_json_string(&czd.encode(), &mut out);
+        }
+
+        out.push(b'}');
+        Ok(out)
+    }
+
+    /// Compute Coz 1.0 metadata (`can`, `cad`, optional `czd`, and `parsed`
+    /// standard `pay` fields) using `pay.alg` and `registry`.
+    ///
+    /// Performs no cryptographic signature verification and never mutates
+    /// `self.key`.
+    pub fn meta(&self, registry: &Registry) -> Result<Meta> {
+        self.meta_with_alg(registry, None)
+    }
+
+    /// Compute Coz 1.0 metadata for contextual cozies where `alg` may be
+    /// supplied externally via `alg_override`.
+    ///
+    /// - Missing `pay` -> [`ErrorCode::MissingPay`](crate::ErrorCode::MissingPay)
+    /// - Both `pay.alg` and `alg_override` present and differing ->
+    ///   [`ErrorCode::AlgMismatch`](crate::ErrorCode::AlgMismatch)
+    /// - Neither present, or unknown/unregistered algorithm ->
+    ///   [`ErrorCode::UnknownAlg`](crate::ErrorCode::UnknownAlg)
+    /// - Supports both signing algorithms (using their partner hash) and hash
+    ///   algorithms (using themselves)
+    /// - Computes `czd` if and only if `self.sig` is `Some`
+    pub fn meta_with_alg(&self, registry: &Registry, alg_override: Option<&str>) -> Result<Meta> {
+        self.meta_with_alg_and_max_rvk(registry, alg_override, DEFAULT_MAX_RVK_SIZE)
+    }
+
+    /// Compute Coz 1.0 metadata with an explicit `max_rvk_size` byte limit
+    /// (`0` disables the limit).
+    pub fn meta_with_alg_and_max_rvk(
+        &self,
+        registry: &Registry,
+        alg_override: Option<&str>,
+        max_rvk_size: usize,
+    ) -> Result<Meta> {
+        let Some(pay_bytes) = self.pay.as_deref() else {
+            return Err(Error::MissingPay);
+        };
+        let parsed = Pay::parse_internal(pay_bytes, max_rvk_size, false)?;
+
+        let effective_alg = match (parsed.alg.as_deref(), alg_override) {
+            (Some(pay_a), Some(ovr_a)) if !ovr_a.is_empty() && pay_a != ovr_a => {
+                return Err(Error::AlgorithmMismatch {
+                    key_alg: String::from(ovr_a),
+                    pay_alg: String::from(pay_a),
+                });
+            },
+            (Some(pay_a), _) => pay_a,
+            (None, Some(ovr_a)) if !ovr_a.is_empty() => ovr_a,
+            (None, _) => {
+                return Err(Error::UnknownAlg(String::from(
+                    "pay.alg or alg parameter must be set",
+                )));
+            },
+        };
+
+        let hash_alg = resolve_hash_alg(registry, effective_alg)?;
+        let cad = canonical_hash_with_hash(hash_alg, pay_bytes, None)?;
+        let can = parsed.can().map(|c| c.to_vec()).unwrap_or_default();
+        let czd = match self.sig.as_ref() {
+            Some(sig) => Some(gen_czd_with_hash(hash_alg, cad.as_bytes(), sig.as_bytes())?),
+            None => None,
+        };
+
+        Ok(Meta {
+            can,
+            cad,
+            czd,
+            parsed,
+        })
+    }
+
+    /// Compute metadata via [`WireCoz::meta`] and populate `self.can`,
+    /// `self.cad`, and `self.czd` in place (clearing `self.czd` when `sig` is
+    /// absent and never modifying `self.key`).
+    pub fn apply_meta(&mut self, registry: &Registry) -> Result<Pay> {
+        self.apply_meta_with_alg(registry, None)
+    }
+
+    /// Compute metadata via [`WireCoz::meta_with_alg`] and populate `self.can`,
+    /// `self.cad`, and `self.czd` in place (clearing `self.czd` when `sig` is
+    /// absent and never modifying `self.key`).
+    pub fn apply_meta_with_alg(
+        &mut self,
+        registry: &Registry,
+        alg_override: Option<&str>,
+    ) -> Result<Pay> {
+        let meta = self.meta_with_alg(registry, alg_override)?;
+        let cad = meta.cad.to_non_empty_b64()?;
+        let czd = meta.czd.as_ref().map(Czd::to_non_empty_b64).transpose()?;
+        self.can = Some(meta.can);
+        self.cad = Some(cad);
+        self.czd = czd;
+        Ok(meta.parsed)
+    }
+}
+
+/// Resolve the [`DynHashAlg`] corresponding to `alg_name` (either a signing
+/// algorithm's partner hash or a hash algorithm itself) using `registry` and
+/// built-in [`AnyAlg`] metadata.
+fn resolve_hash_alg<'a>(registry: &'a Registry, alg_name: &str) -> Result<&'a dyn DynHashAlg> {
+    if let Some(params) = registry.params(alg_name) {
+        if let Some(hash) = registry.hash(params.hash) {
+            return Ok(hash);
+        }
+    }
+    if let Ok(any) = alg_name.parse::<AnyAlg>() {
+        if let Some(hash) = registry.hash(any.hash_alg().name()) {
+            return Ok(hash);
+        }
+    }
+    Err(Error::UnknownAlg(format!("unknown alg `{alg_name}`")))
 }
 
 // ============================================================================
@@ -283,7 +1041,7 @@ impl PayBuilder {
 }
 
 // ============================================================================
-// Coz - Signed Message
+// Coz - Signed Message (legacy pre-1.0 typed wrapper)
 // ============================================================================
 
 /// A signed Coz message.
@@ -369,11 +1127,7 @@ where
 // Serialization for Coz
 // ============================================================================
 
-/// Algorithm-agnostic JSON representation of a Coz message.
-///
-/// This type is useful for storage and serialization when the algorithm
-/// type is not known at compile time. It contains the raw pay object
-/// and signature bytes.
+/// Algorithm-agnostic JSON representation of a Coz message (legacy pre-1.0).
 ///
 /// # Example
 ///
@@ -397,9 +1151,8 @@ pub struct CozJson {
 }
 
 impl<'de> Deserialize<'de> for CozJson {
-    /// Accepts the plain form `{"pay":..,"sig":..}` and the wrapped form
-    /// `{"coz":{"pay":..,"sig":..}}` (README, "Coz object"), refusing
-    /// duplicate members at any depth.
+    /// Accepts the plain form `{"pay":..,"sig":..}` and the legacy wrapped form
+    /// `{"coz":{"pay":..,"sig":..}}`, refusing duplicate members at any depth.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         use serde::de::Error as _;
 
@@ -418,9 +1171,7 @@ impl<'de> Deserialize<'de> for CozJson {
         };
         let pay = map_remove(&mut m, "pay").ok_or_else(|| D::Error::missing_field("pay"))?;
         let sig = match map_remove(&mut m, "sig") {
-            Some(Value::String(s)) => {
-                Base64UrlUnpadded::decode_vec(&s).map_err(D::Error::custom)?
-            },
+            Some(Value::String(s)) => b64::decode(&s).map_err(D::Error::custom)?,
             Some(_) => return Err(D::Error::custom("`sig` must be a string")),
             None => return Err(D::Error::missing_field("sig")),
         };
@@ -506,7 +1257,7 @@ where
     vk.verify(cad.as_bytes(), sig)
 }
 
-/// Canonical digest of a raw pay, after the README's `now`/`rvk` range rule.
+/// Canonical digest of a raw pay, after the Coz `now`/`rvk` range rule.
 #[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 fn checked_cad<A: Algorithm>(pay_json: &[u8]) -> Result<Cad> {
     raw::check_pay_times(&raw::members(pay_json)?)?;

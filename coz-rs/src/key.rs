@@ -1941,9 +1941,7 @@ mod thumbprint_serde_tests {
         pay.msg = Some("hi".into());
 
         assert_eq!(
-            sk.sign_pay_raw_with_rng(&pay, &mut rng)
-                .unwrap_err()
-                .code(),
+            sk.sign_pay_raw_with_rng(&pay, &mut rng).unwrap_err().code(),
             ErrorCode::UnknownAlg
         );
 
@@ -1952,7 +1950,10 @@ mod thumbprint_serde_tests {
             sig: Some(NonEmptyB64::new(vec![3; 4]).unwrap()),
             ..Coz::default()
         };
-        assert_eq!(vk.verify_coz(&coz).unwrap_err().code(), ErrorCode::UnknownAlg);
+        assert_eq!(
+            vk.verify_coz(&coz).unwrap_err().code(),
+            ErrorCode::UnknownAlg
+        );
 
         let mut reg = Registry::new();
         reg.register_hash::<EmptyDigestHash<false>>().unwrap();

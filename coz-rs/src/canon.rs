@@ -1,7 +1,9 @@
-//! JSON canonicalization for Coz.
+//! JSON canonicalization and digest computation for Coz 1.0 (`#![no_std]` + `alloc`).
 //!
-//! This module provides functions for extracting field order, generating
-//! canonical JSON forms, and computing canonical digests.
+//! This module provides functions for extracting field order ([`canon`]),
+//! generating byte-preserving canonical JSON ([`canonical`]), validating raw
+//! JSON values ([`check_json_value`], [`check_unique_members`]), and computing
+//! canonical digests ([`Cad`]) and Coz digests ([`Czd`]).
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -15,25 +17,26 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "sha2")]
 use sha2::Sha256;
 
-use crate::alg::Algorithm;
-use crate::error::Result;
+use crate::alg::{Algorithm, DynHashAlg};
+use crate::b64::{self, NonEmptyB64};
+use crate::error::{Error, Result};
 use crate::raw;
 
 // ============================================================================
 // Constants
 // ============================================================================
 
-/// Canon for key thumbprint: `["alg", "pub"]`
+/// Canon for key thumbprint: `["alg", "pub"]`.
 pub const KEY_CANON: &[&str] = &["alg", "pub"];
 
-/// Canon for czd: `["cad", "sig"]`
+/// Canon for `czd`: `["cad", "sig"]`.
 pub const CZD_CANON: &[&str] = &["cad", "sig"];
 
 // ============================================================================
 // Cad - Canonical Digest
 // ============================================================================
 
-/// Canonical digest of the payload.
+/// Canonical digest of the payload (`cad`).
 ///
 /// This is the hash of the canonical JSON form of `pay`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,26 +44,36 @@ pub const CZD_CANON: &[&str] = &["cad", "sig"];
 pub struct Cad(#[serde(with = "crate::b64")] Vec<u8>);
 
 impl Cad {
-    /// Create from raw bytes.
+    /// Create from raw digest bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
 
-    /// Get the raw bytes.
+    /// Borrow the raw digest bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// Encode as b64ut string.
+    /// Consume and return the underlying digest bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Convert to a validated [`NonEmptyB64`].
+    pub fn to_non_empty_b64(&self) -> Result<NonEmptyB64> {
+        NonEmptyB64::new(self.0.clone())
+    }
+
+    /// Encode as a canonical `b64ut` string.
     pub fn to_b64(&self) -> String {
-        use base64ct::{Base64UrlUnpadded, Encoding};
-        Base64UrlUnpadded::encode_string(&self.0)
+        b64::encode(&self.0)
     }
 }
 
 impl fmt::Display for Cad {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.to_b64())
+        f.write_str(&self.to_b64())
     }
 }
 
@@ -74,44 +87,59 @@ impl AsRef<[u8]> for Cad {
 // Czd - Coz Digest
 // ============================================================================
 
-/// Coz digest - hash of canonical `{"cad":"...","sig":"..."}`.
+/// Coz digest (`czd`) — hash of canonical `{"cad":"...","sig":"..."}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[must_use = "coz digests should not be discarded"]
 pub struct Czd(#[serde(with = "crate::b64")] Vec<u8>);
 
 impl Czd {
-    /// Create from raw bytes.
+    /// Create from raw digest bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
 
-    /// Get the raw bytes.
+    /// Borrow the raw digest bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// Encode as b64ut string.
-    pub fn to_b64(&self) -> String {
-        use base64ct::{Base64UrlUnpadded, Encoding};
-        Base64UrlUnpadded::encode_string(&self.0)
+    /// Consume and return the underlying digest bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
     }
 
-    /// Compute czd from cad and signature bytes.
-    pub fn compute<A: Algorithm>(cad: &Cad, sig: &[u8]) -> Self {
-        use base64ct::{Base64UrlUnpadded, Encoding};
+    /// Convert to a validated [`NonEmptyB64`].
+    pub fn to_non_empty_b64(&self) -> Result<NonEmptyB64> {
+        NonEmptyB64::new(self.0.clone())
+    }
 
+    /// Encode as a canonical `b64ut` string.
+    pub fn to_b64(&self) -> String {
+        b64::encode(&self.0)
+    }
+
+    /// Compute `czd` from `cad` and signature bytes using a compile-time
+    /// legacy [`Algorithm`].
+    pub fn compute<A: Algorithm>(cad: &Cad, sig: &[u8]) -> Self {
         let cad_b64 = cad.to_b64();
-        let sig_b64 = Base64UrlUnpadded::encode_string(sig);
+        let sig_b64 = b64::encode(sig);
         let canonical = format!(r#"{{"cad":"{cad_b64}","sig":"{sig_b64}"}}"#);
 
         let hash = <A::Hasher>::digest(canonical.as_bytes());
         Self::from_bytes(hash.to_vec())
     }
+
+    /// Compute `czd` from `cad` and signature bytes using any Coz 1.0
+    /// [`DynHashAlg`].
+    pub fn compute_with_hash(hash: &dyn DynHashAlg, cad: &Cad, sig: &[u8]) -> Result<Self> {
+        gen_czd_with_hash(hash, cad.as_bytes(), sig)
+    }
 }
 
 impl fmt::Display for Czd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.to_b64())
+        f.write_str(&self.to_b64())
     }
 }
 
@@ -125,52 +153,67 @@ impl AsRef<[u8]> for Czd {
 // Canon functions
 // ============================================================================
 
-/// Check that a JSON object repeats no member name at any depth, by the
-/// decoded name (`"a"` and `"\u0061"` are one name).
-///
-/// This is the scan `canon`, `canonical` and `canonical_hash` apply, exposed
-/// so a caller that must classify the refusal gets it typed.
+/// Validate any JSON value for strict Coz 1.0 syntax: valid UTF-8, RFC 8259
+/// grammar, no lone UTF-16 surrogates, no duplicate member names at any depth,
+/// and no trailing data.
+pub fn check_json_value(json: &[u8]) -> Result<()> {
+    raw::check_json_value(json)
+}
+
+/// Check that a JSON object repeats no member name at any depth, by decoded
+/// name (`"a"` and `"\u0061"` are the same name).
 ///
 /// # Errors
 ///
-/// - [`Error::DuplicateMember`]: a member name repeats within one object
-/// - [`Error::Canonicalization`] or [`Error::Json`]: `json` is not a JSON
-///   object
+/// - [`Error::DuplicateMember`] (`ErrorCode::Duplicate`): a member name repeats
+///   within one object at any depth
+/// - [`Error::NotObject`] (`ErrorCode::NotObject`): `json` is valid JSON but
+///   not an object
+/// - [`Error::Canonicalization`] (`ErrorCode::Json`): invalid UTF-8, syntax
+///   error, lone surrogate, or trailing data
 pub fn check_unique_members(json: &[u8]) -> Result<()> {
-    raw::members(json).map(drop)
+    raw::compact_object(json).map(drop)
 }
 
-/// Extract the field names (canon) from JSON in order of appearance.
+/// Validate and compact a JSON object, removing only insignificant whitespace
+/// while preserving all value bytes verbatim.
+pub fn compact_object(input: &[u8]) -> Result<Vec<u8>> {
+    raw::compact_object(input)
+}
+
+/// Extract the top-level field names (`can`) from a JSON object in order of
+/// appearance, with JSON string escapes decoded.
 ///
-/// Only extracts top-level fields, no recursion. Duplicate member names, at
-/// any depth, are an [`Error::DuplicateMember`] (README, duplicate field
-/// names).
+/// Only extracts top-level fields (no recursion). Duplicate member names at
+/// any depth fail with [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate),
+/// non-object JSON fails with [`ErrorCode::NotObject`](crate::ErrorCode::NotObject),
+/// and invalid UTF-8/JSON fails with [`ErrorCode::Json`](crate::ErrorCode::Json).
 pub fn canon(json: &[u8]) -> Result<Vec<String>> {
     Ok(raw::members(json)?.into_iter().map(|m| m.name).collect())
 }
 
-/// Generate the canonical form of JSON.
+/// Generate the canonical form of a JSON object.
 ///
-/// The README's steps, and only these: omit fields not in canon, order fields
-/// by canon, omit insignificant whitespace. Member values keep their bytes as
-/// received (number spelling, string escapes, nested member order).
+/// Applies Coz's three canonicalization steps only: omit fields not in
+/// `fields`, order fields by `fields`, and omit insignificant whitespace.
+/// Member values keep their exact bytes as received (number spellings, string
+/// escapes, nested member order).
 ///
 /// If `fields` is `None`, every field is kept in order of appearance. If
 /// `fields` is `Some`, only those fields are included, in the given order;
-/// a name listed twice is emitted once. Duplicate member names in the input,
-/// at any depth, are an [`Error::DuplicateMember`].
+/// a name listed twice is emitted once. Duplicate member names in the input
+/// at any depth fail with [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate).
 pub fn canonical(input: &[u8], fields: Option<&[&str]>) -> Result<Vec<u8>> {
-    let members = raw::members(input)?;
-    let selected: Vec<&raw::Member> = match fields {
-        None => members.iter().collect(),
-        Some(list) => {
-            let mut seen = BTreeSet::new();
-            list.iter()
-                .filter(|f| seen.insert(**f))
-                .filter_map(|f| members.iter().find(|m| m.name == *f))
-                .collect()
-        },
+    let Some(list) = fields else {
+        return raw::compact_object(input);
     };
+    let members = raw::members(input)?;
+    let mut seen = BTreeSet::new();
+    let selected: Vec<&raw::Member> = list
+        .iter()
+        .filter(|f| seen.insert(**f))
+        .filter_map(|f| members.iter().find(|m| m.name == *f))
+        .collect();
     let mut out = vec![b'{'];
     for (n, m) in selected.into_iter().enumerate() {
         if n > 0 {
@@ -184,9 +227,46 @@ pub fn canonical(input: &[u8], fields: Option<&[&str]>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Compute the canonical hash of JSON.
-///
-/// Uses the algorithm's associated hasher.
+/// Compute the canonical hash (`cad`) of a JSON object using any Coz 1.0
+/// [`DynHashAlg`].
+pub fn canonical_hash_with_hash(
+    hash: &dyn DynHashAlg,
+    input: &[u8],
+    fields: Option<&[&str]>,
+) -> Result<Cad> {
+    let canonical_bytes = canonical(input, fields)?;
+    let digest = hash.hash(&canonical_bytes);
+    if digest.is_empty() {
+        return Err(Error::UnknownAlg(format!(
+            "hash `{}` produced an empty digest",
+            hash.params().name
+        )));
+    }
+    Ok(Cad::from_bytes(digest))
+}
+
+/// Compute `czd` (hash of canonical `{"cad":"<b64ut>","sig":"<b64ut>"}`)
+/// using any Coz 1.0 [`DynHashAlg`].
+pub fn gen_czd_with_hash(hash: &dyn DynHashAlg, cad: &[u8], sig: &[u8]) -> Result<Czd> {
+    let cad_b64 = b64::encode(cad);
+    let sig_b64 = b64::encode(sig);
+    let mut buf = Vec::with_capacity(20 + cad_b64.len() + sig_b64.len());
+    buf.extend_from_slice(br#"{"cad":""#);
+    buf.extend_from_slice(cad_b64.as_bytes());
+    buf.extend_from_slice(br#"","sig":""#);
+    buf.extend_from_slice(sig_b64.as_bytes());
+    buf.extend_from_slice(br#""}"#);
+    let digest = hash.hash(&buf);
+    if digest.is_empty() {
+        return Err(Error::UnknownAlg(format!(
+            "hash `{}` produced an empty digest",
+            hash.params().name
+        )));
+    }
+    Ok(Czd::from_bytes(digest))
+}
+
+/// Compute the canonical hash of JSON using a compile-time legacy [`Algorithm`].
 pub fn canonical_hash<A: Algorithm>(input: &[u8], fields: Option<&[&str]>) -> Result<Cad> {
     let canonical_bytes = canonical(input, fields)?;
     let hash = <A::Hasher>::digest(&canonical_bytes);
@@ -216,7 +296,7 @@ pub fn canonical_hash_for_alg(input: &[u8], alg: &str, fields: Option<&[&str]>) 
     }
 }
 
-/// Compute czd with runtime algorithm dispatch.
+/// Compute `czd` with runtime algorithm dispatch.
 ///
 /// Returns `None` for unknown algorithms.
 pub fn czd_for_alg(cad: &Cad, sig: &[u8], alg: &str) -> Option<Czd> {
@@ -252,14 +332,53 @@ pub fn hash_sha256(input: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ErrorCode;
     #[cfg(feature = "sha2")]
     use crate::alg::ES256;
+    use crate::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, Registry};
+
+    struct DummyHash;
+    impl HashAlgorithm for DummyHash {
+        const PARAMS: AlgParams = AlgParams::hash(
+            "TEST-HSH",
+            GenAlg::Custom("TEST"),
+            FamAlg::Custom("TEST"),
+            4,
+        );
+
+        fn hash(data: &[u8]) -> Vec<u8> {
+            let mut acc = [0u8; 4];
+            for (i, &b) in data.iter().enumerate() {
+                acc[i % 4] = acc[i % 4].wrapping_add(b);
+            }
+            acc.to_vec()
+        }
+    }
 
     #[test]
-    fn canon_extracts_field_order() {
-        let json = br#"{"msg":"hello","alg":"ES256","tmb":"abc"}"#;
+    fn canon_extracts_field_order_and_unescapes_names() {
+        let json = br#"{"z":1,"alg":"ES256","a":{"y":1,"b":2},"\u00e9":1}"#;
         let fields = canon(json).unwrap();
-        assert_eq!(fields, vec!["msg", "alg", "tmb"]);
+        assert_eq!(fields, vec!["z", "alg", "a", "é"]);
+    }
+
+    #[test]
+    fn canon_non_object_and_empty_error_codes() {
+        for raw in [b"null".as_slice(), b"[]", b"1", b"\"a\"", b"true"] {
+            assert_eq!(canon(raw).unwrap_err().code(), ErrorCode::NotObject);
+            assert_eq!(
+                canonical(raw, None).unwrap_err().code(),
+                ErrorCode::NotObject
+            );
+            assert_eq!(
+                canonical(raw, Some(&["a"])).unwrap_err().code(),
+                ErrorCode::NotObject
+            );
+        }
+        for raw in [b"".as_slice(), b" "] {
+            assert_eq!(canon(raw).unwrap_err().code(), ErrorCode::Json);
+            assert_eq!(canonical(raw, None).unwrap_err().code(), ErrorCode::Json);
+        }
     }
 
     #[test]
@@ -273,14 +392,13 @@ mod tests {
     fn canonical_with_fields() {
         let json = br#"{"c":3,"a":1,"b":2}"#;
         let result = canonical(json, Some(&["a", "b"])).unwrap();
-        // Only a and b in that order
         assert_eq!(result, br#"{"a":1,"b":2}"#);
     }
 
     #[test]
-    fn canonical_reorders_fields() {
+    fn canonical_reorders_fields_and_dedups_list() {
         let json = br#"{"z":26,"a":1,"m":13}"#;
-        let result = canonical(json, Some(&["a", "m", "z"])).unwrap();
+        let result = canonical(json, Some(&["a", "m", "a", "z"])).unwrap();
         assert_eq!(result, br#"{"a":1,"m":13,"z":26}"#);
     }
 
@@ -288,8 +406,31 @@ mod tests {
     fn canonical_missing_field_omitted() {
         let json = br#"{"a":1,"b":2}"#;
         let result = canonical(json, Some(&["a", "c", "b"])).unwrap();
-        // c is missing, so only a and b
         assert_eq!(result, br#"{"a":1,"b":2}"#);
+    }
+
+    #[test]
+    fn canonical_hash_and_czd_with_dyn_hash() {
+        let mut reg = Registry::new();
+        reg.register_hash::<DummyHash>().unwrap();
+        let h = reg.hash("TEST-HSH").unwrap();
+
+        let cad = canonical_hash_with_hash(h, br#"{ "a" : 1 }"#, None).unwrap();
+        assert_eq!(cad.as_bytes(), DummyHash::hash(br#"{"a":1}"#).as_slice());
+
+        let sig = b"sigbytes";
+        let czd = gen_czd_with_hash(h, cad.as_bytes(), sig).unwrap();
+        let czd2 = Czd::compute_with_hash(h, &cad, sig).unwrap();
+        assert_eq!(czd, czd2);
+        let expected_input = format!(
+            r#"{{"cad":"{}","sig":"{}"}}"#,
+            cad.to_b64(),
+            b64::encode(sig)
+        );
+        assert_eq!(
+            czd.as_bytes(),
+            DummyHash::hash(expected_input.as_bytes()).as_slice()
+        );
     }
 
     #[cfg(feature = "sha2")]
@@ -297,14 +438,14 @@ mod tests {
     fn canonical_hash_es256() {
         let json = br#"{"msg":"test","alg":"ES256"}"#;
         let cad = canonical_hash::<ES256>(json, None).unwrap();
-        assert_eq!(cad.as_bytes().len(), 32); // SHA-256
+        assert_eq!(cad.as_bytes().len(), 32);
     }
 
     #[test]
     fn cad_to_b64() {
         let cad = Cad::from_bytes(vec![0; 32]);
         let b64 = cad.to_b64();
-        assert_eq!(b64.len(), 43); // 32 bytes in b64ut
+        assert_eq!(b64.len(), 43);
         assert!(!b64.contains('='));
     }
 

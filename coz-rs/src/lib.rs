@@ -28,6 +28,7 @@ pub mod algs;
 pub mod b64;
 pub mod canon;
 pub mod coz;
+pub mod digest;
 pub mod error;
 #[cfg(all(test, feature = "sha2"))]
 mod golden;
@@ -52,13 +53,14 @@ pub use algs::hash::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256}
 pub use algs::hash::{Sha224, Sha256, Sha384, Sha512};
 pub use b64::{B64, NonEmptyB64};
 // Re-export crypto primitives for downstream crates
+pub use ::digest as digest_traits;
 pub use base64ct;
 pub use canon::{
     CZD_CANON, Cad, Czd, KEY_CANON, canon, canonical, canonical_hash, canonical_hash_for_alg,
     check_unique_members, czd_for_alg,
 };
 pub use coz::{Coz, CozJson, Pay, PayBuilder, sign_json, verify_json};
-pub use digest;
+pub use digest::{ExternalDigest, parse_digest};
 pub use error::{Error, ErrorCode, Result};
 pub use key::{
     KeyPair, SigningKey, Thumbprint, VerifyingKey, compute_thumbprint_for_alg,

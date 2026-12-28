@@ -1237,6 +1237,18 @@ impl Registry {
     pub fn sym_names(&self) -> impl Iterator<Item = &str> {
         self.syms.keys().map(String::as_str)
     }
+
+    /// Parse an external Coz digest (`<b64ut>`, `<alg>:<b64ut>`, or
+    /// `coz:<alg>:<b64ut>`), validating labels against algorithms registered
+    /// in this [`Registry`].
+    ///
+    /// Unlike [`parse_digest`](crate::parse_digest), which accepts built-in
+    /// [`AnyAlg`] names, this method supports custom third-party algorithms
+    /// registered in `self` and rejects algorithms absent from `self` with
+    /// [`ErrorCode::UnknownAlg`](crate::ErrorCode::UnknownAlg).
+    pub fn parse_digest(&self, s: &str) -> Result<crate::digest::ExternalDigest> {
+        crate::digest::parse_digest_with(s, |label| self.contains(label))
+    }
 }
 
 // ============================================================================

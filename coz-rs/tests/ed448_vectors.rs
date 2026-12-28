@@ -857,6 +857,109 @@ fn ed448_cofactored_low_order_and_s_bounds() {
 }
 
 #[test]
+fn ed448_non_canonical_r_rejected_end_to_end() {
+    let reg = Registry::standard();
+    let msg = b"coz";
+
+    let mut identity = [0u8; 57];
+    identity[0] = 1;
+
+    // Baseline: canonical identity R with A = identity and S = 0 verifies.
+    let mut canonical_sig = [0u8; 114];
+    canonical_sig[..57].copy_from_slice(&identity);
+    assert!(Ed448::verify(&identity, msg, &canonical_sig));
+    assert!(Ed448ph::verify(&identity, msg, &canonical_sig));
+
+    let mut y_eq_p = [0u8; 57];
+    y_eq_p[..56].copy_from_slice(&ED448_P_LE);
+
+    let mut y_eq_p_plus_1 = [0u8; 57];
+    y_eq_p_plus_1[28..56].fill(0xff);
+
+    let mut unused_bit_0 = identity;
+    unused_bit_0[56] = 0x01;
+
+    let mut unused_bit_6 = identity;
+    unused_bit_6[56] = 0x40;
+
+    let mut unused_all_low_7 = identity;
+    unused_all_low_7[56] = 0x7f;
+
+    let mut neg_zero_id = identity;
+    neg_zero_id[56] = 0x80;
+
+    let mut neg_zero_o2 = [0xffu8; 57];
+    neg_zero_o2[0] = 0xfe;
+    neg_zero_o2[28] = 0xfe;
+    neg_zero_o2[56] = 0x80;
+
+    let mut off_curve_y2 = [0u8; 57];
+    off_curve_y2[0] = 2;
+
+    let bad_r_cases: &[(&str, [u8; 57])] = &[
+        ("y = p", y_eq_p),
+        ("y = p + 1", y_eq_p_plus_1),
+        ("unused bit 0 in byte 56", unused_bit_0),
+        ("unused bit 6 in byte 56", unused_bit_6),
+        ("all 7 unused bits in byte 56", unused_all_low_7),
+        ("negative zero (0, 1)|0x80", neg_zero_id),
+        ("negative zero (0, -1)|0x80", neg_zero_o2),
+        ("off-curve y = 2", off_curve_y2),
+    ];
+
+    for (alg, direct_verify) in [
+        ("Ed448", Ed448::verify as fn(&[u8], &[u8], &[u8]) -> bool),
+        (
+            "Ed448ph",
+            Ed448ph::verify as fn(&[u8], &[u8], &[u8]) -> bool,
+        ),
+    ] {
+        let mut key = Key {
+            alg: Some(alg.into()),
+            pub_key: Some(identity.to_vec()),
+            ..Key::default()
+        };
+        key.consistent(&reg)
+            .expect("identity key must be consistent");
+
+        // Confirm baseline canonical Coz verifies Ok(true).
+        let baseline_json = format!(
+            r#"{{"pay":{{"alg":"{alg}"}},"sig":"{}"}}"#,
+            b64::encode(&canonical_sig)
+        );
+        let baseline_coz =
+            Coz::from_json_bytes(baseline_json.as_bytes(), &reg).expect("parse baseline coz");
+        assert!(
+            key.verify_coz(&baseline_coz, &reg)
+                .expect("verify baseline"),
+            "{alg}: baseline canonical R with A=identity, S=0 must verify"
+        );
+
+        for &(name, bad_r) in bad_r_cases {
+            let mut sig = [0u8; 114];
+            sig[..57].copy_from_slice(&bad_r);
+
+            assert!(
+                !direct_verify(&identity, msg, &sig),
+                "{alg}::verify accepted non-canonical/invalid R ({name})"
+            );
+
+            let coz_json = format!(
+                r#"{{"pay":{{"alg":"{alg}"}},"sig":"{}"}}"#,
+                b64::encode(&sig)
+            );
+            let coz =
+                Coz::from_json_bytes(coz_json.as_bytes(), &reg).expect("parse coz with invalid R");
+            assert!(
+                !key.verify_coz(&coz, &reg)
+                    .expect("verify_coz must return Ok(false), not error"),
+                "{alg} Key::verify_coz accepted non-canonical/invalid R ({name})"
+            );
+        }
+    }
+}
+
+#[test]
 fn ed448_torsion_mixed_order_with_nonzero_s() {
     let reg = Registry::standard();
     let mut prv = [0u8; 57];

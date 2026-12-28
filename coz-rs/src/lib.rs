@@ -39,10 +39,10 @@ mod strict;
 pub mod timestamp;
 
 pub use alg::{
-    Alg, AlgParams, AlgUse, Algorithm, AnyAlg, Curve, DynHashAlg, DynSigAlg, DynSymAlg, ES256,
-    ES384, ES512, Ed25519, FamAlg, GenAlg, HashAlg, HashAlgorithm, HashStreamer, HmacHashAlgorithm,
-    MIN_SYM_PRV_SIZE, Registry, SigAlg, SigningAlgorithm, SymmetricAlgorithm, b64_encoded_len,
-    validate_alg_name,
+    Alg, AlgParams, AlgUse, Algorithm, AnyAlg, Curve, DynCryptoRng, DynHashAlg, DynSigAlg,
+    DynSymAlg, ES256, ES384, ES512, Ed25519, FamAlg, GenAlg, HashAlg, HashAlgorithm, HashStreamer,
+    HmacHashAlgorithm, MIN_SYM_PRV_SIZE, Registry, SigAlg, SigningAlgorithm, SymmetricAlgorithm,
+    b64_encoded_len, validate_alg_name,
 };
 pub use b64::{B64, NonEmptyB64};
 // Re-export crypto primitives for downstream crates

@@ -7,8 +7,9 @@
 //! - Metadata types: [`AlgParams`], [`GenAlg`], [`FamAlg`], [`AlgUse`], [`Curve`]
 //! - Open algorithm traits: [`HashAlgorithm`], [`HashStreamer`],
 //!   [`HmacHashAlgorithm`], [`SigningAlgorithm`], [`SymmetricAlgorithm`]
-//! - Object-safe adapters ([`DynHashAlg`], [`DynSigAlg`], [`DynSymAlg`]) and
-//!   the non-global [`Registry`] for runtime dispatch and third-party algorithms
+//! - Object-safe adapters ([`DynCryptoRng`], [`DynHashAlg`], [`DynSigAlg`],
+//!   [`DynSymAlg`]) and the non-global [`Registry`] for runtime dispatch and
+//!   third-party algorithms
 //! - Built-in algorithm enums: [`HashAlg`], [`SigAlg`], [`AnyAlg`], and the
 //!   legacy [`Alg`] selector (retained until `key.rs` and integration tests
 //!   transition to [`SigAlg`])
@@ -57,6 +58,22 @@ pub fn validate_alg_name(name: &str) -> Result<()> {
     }
     if name.starts_with("Unknown") || name.contains(':') || name == "coz" {
         return Err(Error::UnknownAlg(format!("reserved alg name `{name}`")));
+    }
+    Ok(())
+}
+
+fn validate_genus_family(name: &str, genus: GenAlg, family: FamAlg) -> Result<()> {
+    let g = genus.as_str();
+    if g.is_empty() || g.starts_with("Unknown") {
+        return Err(Error::UnknownAlg(format!(
+            "alg `{name}` must have a valid genus, got `{g}`"
+        )));
+    }
+    let f = family.as_str();
+    if f.is_empty() || f.starts_with("Unknown") {
+        return Err(Error::UnknownAlg(format!(
+            "alg `{name}` must have a valid family, got `{f}`"
+        )));
     }
     Ok(())
 }
@@ -459,6 +476,10 @@ pub trait HmacHashAlgorithm: HashAlgorithm {
 /// Coz checks key and signature lengths against `PARAMS` at the wire boundary,
 /// and algorithms also enforce cryptographic key validity in [`check_public`]
 /// and [`check_private`].
+///
+/// Signing accepts a [`CryptoRng`] so hedged schemes (such as FIPS 204
+/// `MLDSA65-Ed25519`) work cleanly in `#![no_std]` environments; deterministic
+/// schemes simply ignore `rng`.
 pub trait SigningAlgorithm: Send + Sync + 'static {
     /// Normative algorithm metadata.
     const PARAMS: AlgParams;
@@ -498,12 +519,35 @@ pub trait SigningAlgorithm: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Sign canonical digest `cad` with private key `prv`.
-    fn sign(prv: &[u8], cad: &[u8]) -> Result<Vec<u8>>;
+    /// Sign canonical digest `cad` with private key `prv` using `rng`.
+    ///
+    /// Deterministic algorithms (ECDSA RFC 6979, Ed25519, BLS12-381) may ignore
+    /// `rng`; hedged algorithms (e.g. `MLDSA65-Ed25519`) draw randomness from
+    /// `rng` without requiring `std`.
+    fn sign_with_rng<R: Rng + CryptoRng>(prv: &[u8], cad: &[u8], rng: &mut R) -> Result<Vec<u8>>;
 
-    /// Sign `cad`, optionally reusing pre-derived `pub_key`.
-    fn sign_with_pub(prv: &[u8], _pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        Self::sign(prv, cad)
+    /// Sign `cad` with `rng`, optionally reusing pre-derived `pub_key`.
+    fn sign_with_pub_and_rng<R: Rng + CryptoRng>(
+        prv: &[u8],
+        _pub_key: &[u8],
+        cad: &[u8],
+        rng: &mut R,
+    ) -> Result<Vec<u8>> {
+        Self::sign_with_rng(prv, cad, rng)
+    }
+
+    /// Sign canonical digest `cad` with private key `prv` using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    fn sign(prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        Self::sign_with_rng(prv, cad, &mut rng)
+    }
+
+    /// Sign `cad` using the OS CSPRNG, optionally reusing pre-derived `pub_key`.
+    #[cfg(feature = "std")]
+    fn sign_with_pub(prv: &[u8], pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        Self::sign_with_pub_and_rng(prv, pub_key, cad, &mut rng)
     }
 
     /// Verify signature `sig` over canonical digest `cad` with `pub_key`.
@@ -547,33 +591,36 @@ pub trait SymmetricAlgorithm: Send + Sync + 'static {
 // Object-Safe Adapters & Non-Global Registry
 // ============================================================================
 
-/// Internal bridge exposing a `&mut dyn FnMut(&mut [u8])` fill closure as a
-/// `rand_core::Rng + CryptoRng` so [`DynSigAlg`] and [`DynSymAlg`] remain
-/// object-safe without `std`.
-struct FillRng<'a>(&'a mut dyn FnMut(&mut [u8]));
+/// Object-safe cryptographic RNG trait preserving the [`CryptoRng`] marker.
+///
+/// Implemented automatically for every `T: Rng + CryptoRng`. Non-cryptographic
+/// RNGs and arbitrary closures cannot implement this trait.
+pub trait DynCryptoRng: Rng + CryptoRng {}
 
-impl TryRng for FillRng<'_> {
+impl<T: Rng + CryptoRng + ?Sized> DynCryptoRng for T {}
+
+/// Internal adapter forwarding `&mut dyn DynCryptoRng` into generic
+/// `R: Rng + CryptoRng` bounds without erasing [`CryptoRng`].
+struct DynRngAdapter<'a>(&'a mut dyn DynCryptoRng);
+
+impl TryRng for DynRngAdapter<'_> {
     type Error = Infallible;
 
     fn try_next_u32(&mut self) -> core::result::Result<u32, Infallible> {
-        let mut buf = [0u8; 4];
-        (self.0)(&mut buf);
-        Ok(u32::from_le_bytes(buf))
+        Ok(self.0.next_u32())
     }
 
     fn try_next_u64(&mut self) -> core::result::Result<u64, Infallible> {
-        let mut buf = [0u8; 8];
-        (self.0)(&mut buf);
-        Ok(u64::from_le_bytes(buf))
+        Ok(self.0.next_u64())
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Infallible> {
-        (self.0)(dst);
+        self.0.fill_bytes(dst);
         Ok(())
     }
 }
 
-impl TryCryptoRng for FillRng<'_> {}
+impl TryCryptoRng for DynRngAdapter<'_> {}
 
 /// Object-safe dynamic view of a [`HashAlgorithm`].
 pub trait DynHashAlg: Send + Sync {
@@ -586,6 +633,9 @@ pub trait DynHashAlg: Send + Sync {
     /// Create a streaming hasher, if supported.
     fn new_streamer(&self) -> Option<Box<dyn HashStreamer>>;
 
+    /// Return `true` if this hash algorithm supports HMAC computation.
+    fn supports_hmac(&self) -> bool;
+
     /// Compute `HMAC(self, key, data)` if this hash supports HMAC.
     fn hmac(&self, key: &[u8], data: &[u8]) -> Option<Result<Vec<u8>>>;
 }
@@ -595,9 +645,8 @@ pub trait DynSigAlg: Send + Sync {
     /// Normative algorithm parameters.
     fn params(&self) -> AlgParams;
 
-    /// Generate a fresh `(prv, pub)` key pair using the provided CSPRNG fill
-    /// callback.
-    fn generate_with_fill(&self, fill: &mut dyn FnMut(&mut [u8])) -> Result<(Vec<u8>, Vec<u8>)>;
+    /// Generate a fresh `(prv, pub)` key pair using a cryptographic RNG.
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Vec<u8>, Vec<u8>)>;
 
     /// Derive the public key bytes from `prv`.
     fn derive_public(&self, prv: &[u8]) -> Result<Vec<u8>>;
@@ -608,11 +657,32 @@ pub trait DynSigAlg: Send + Sync {
     /// Validate private key bytes.
     fn check_private(&self, prv: &[u8]) -> Result<()>;
 
-    /// Sign canonical digest `cad` with `prv`.
-    fn sign(&self, prv: &[u8], cad: &[u8]) -> Result<Vec<u8>>;
+    /// Sign canonical digest `cad` with `prv` using a cryptographic RNG.
+    fn sign_with_rng(&self, prv: &[u8], cad: &[u8], rng: &mut dyn DynCryptoRng) -> Result<Vec<u8>>;
 
-    /// Sign `cad` reusing pre-derived `pub_key`.
-    fn sign_with_pub(&self, prv: &[u8], pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>>;
+    /// Sign `cad` with a cryptographic RNG, reusing pre-derived `pub_key` when
+    /// it has the expected length.
+    fn sign_with_pub_and_rng(
+        &self,
+        prv: &[u8],
+        pub_key: &[u8],
+        cad: &[u8],
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Vec<u8>>;
+
+    /// Sign canonical digest `cad` with `prv` using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    fn sign(&self, prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        self.sign_with_rng(prv, cad, &mut rng)
+    }
+
+    /// Sign `cad` using the OS CSPRNG, reusing pre-derived `pub_key`.
+    #[cfg(feature = "std")]
+    fn sign_with_pub(&self, prv: &[u8], pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        self.sign_with_pub_and_rng(prv, pub_key, cad, &mut rng)
+    }
 
     /// Verify signature `sig` over `cad` with `pub_key`.
     fn verify(&self, pub_key: &[u8], cad: &[u8], sig: &[u8]) -> bool;
@@ -623,8 +693,8 @@ pub trait DynSymAlg: Send + Sync {
     /// Normative algorithm parameters.
     fn params(&self) -> AlgParams;
 
-    /// Generate a fresh secret key using the provided CSPRNG fill callback.
-    fn generate_with_fill(&self, fill: &mut dyn FnMut(&mut [u8])) -> Result<Vec<u8>>;
+    /// Generate a fresh secret key using a cryptographic RNG.
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Vec<u8>>;
 
     /// Compute the HMAC used for symmetric key thumbprints.
     fn hmac(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>>;
@@ -651,6 +721,10 @@ impl<H: HashAlgorithm> DynHashAlg for HashAdapter<H> {
         H::new_streamer()
     }
 
+    fn supports_hmac(&self) -> bool {
+        false
+    }
+
     fn hmac(&self, _key: &[u8], _data: &[u8]) -> Option<Result<Vec<u8>>> {
         None
     }
@@ -671,6 +745,10 @@ impl<H: HmacHashAlgorithm> DynHashAlg for HmacHashAdapter<H> {
         H::new_streamer()
     }
 
+    fn supports_hmac(&self) -> bool {
+        true
+    }
+
     fn hmac(&self, key: &[u8], data: &[u8]) -> Option<Result<Vec<u8>>> {
         Some(H::hmac(key, data))
     }
@@ -683,12 +761,20 @@ impl<A: SigningAlgorithm> DynSigAlg for SigAdapter<A> {
         A::PARAMS
     }
 
-    fn generate_with_fill(&self, fill: &mut dyn FnMut(&mut [u8])) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut rng = FillRng(fill);
-        A::generate(&mut rng)
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut adapter = DynRngAdapter(rng);
+        A::generate(&mut adapter)
     }
 
     fn derive_public(&self, prv: &[u8]) -> Result<Vec<u8>> {
+        if prv.len() != A::PARAMS.prv_size {
+            return Err(Error::InvalidKey(format!(
+                "{}: expected {}-byte prv, got {}",
+                A::PARAMS.name,
+                A::PARAMS.prv_size,
+                prv.len()
+            )));
+        }
         A::derive_public(prv)
     }
 
@@ -700,15 +786,45 @@ impl<A: SigningAlgorithm> DynSigAlg for SigAdapter<A> {
         A::check_private(prv)
     }
 
-    fn sign(&self, prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        A::sign(prv, cad)
+    fn sign_with_rng(&self, prv: &[u8], cad: &[u8], rng: &mut dyn DynCryptoRng) -> Result<Vec<u8>> {
+        if prv.len() != A::PARAMS.prv_size {
+            return Err(Error::InvalidKey(format!(
+                "{}: expected {}-byte prv, got {}",
+                A::PARAMS.name,
+                A::PARAMS.prv_size,
+                prv.len()
+            )));
+        }
+        let mut adapter = DynRngAdapter(rng);
+        A::sign_with_rng(prv, cad, &mut adapter)
     }
 
-    fn sign_with_pub(&self, prv: &[u8], pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        A::sign_with_pub(prv, pub_key, cad)
+    fn sign_with_pub_and_rng(
+        &self,
+        prv: &[u8],
+        pub_key: &[u8],
+        cad: &[u8],
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Vec<u8>> {
+        if prv.len() != A::PARAMS.prv_size {
+            return Err(Error::InvalidKey(format!(
+                "{}: expected {}-byte prv, got {}",
+                A::PARAMS.name,
+                A::PARAMS.prv_size,
+                prv.len()
+            )));
+        }
+        let mut adapter = DynRngAdapter(rng);
+        if pub_key.len() != A::PARAMS.pub_size {
+            return A::sign_with_rng(prv, cad, &mut adapter);
+        }
+        A::sign_with_pub_and_rng(prv, pub_key, cad, &mut adapter)
     }
 
     fn verify(&self, pub_key: &[u8], cad: &[u8], sig: &[u8]) -> bool {
+        if pub_key.len() != A::PARAMS.pub_size || sig.len() != A::PARAMS.sig_size {
+            return false;
+        }
         A::verify(pub_key, cad, sig)
     }
 }
@@ -720,20 +836,42 @@ impl<S: SymmetricAlgorithm> DynSymAlg for SymAdapter<S> {
         S::PARAMS
     }
 
-    fn generate_with_fill(&self, fill: &mut dyn FnMut(&mut [u8])) -> Result<Vec<u8>> {
-        let mut rng = FillRng(fill);
-        S::generate(&mut rng)
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Vec<u8>> {
+        let mut adapter = DynRngAdapter(rng);
+        S::generate(&mut adapter)
     }
 
     fn hmac(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+        if key.len() != S::PARAMS.prv_size || key.len() < MIN_SYM_PRV_SIZE {
+            return Err(Error::InvalidKey(format!(
+                "{}: expected {}-byte prv (min {MIN_SYM_PRV_SIZE}), got {}",
+                S::PARAMS.name,
+                S::PARAMS.prv_size,
+                key.len()
+            )));
+        }
         S::Hash::hmac(key, data)
     }
 
     fn sign(&self, prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
+        if prv.len() != S::PARAMS.prv_size || prv.len() < MIN_SYM_PRV_SIZE {
+            return Err(Error::InvalidKey(format!(
+                "{}: expected {}-byte prv (min {MIN_SYM_PRV_SIZE}), got {}",
+                S::PARAMS.name,
+                S::PARAMS.prv_size,
+                prv.len()
+            )));
+        }
         S::sign(prv, cad)
     }
 
     fn verify(&self, prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
+        if prv.len() != S::PARAMS.prv_size
+            || prv.len() < MIN_SYM_PRV_SIZE
+            || sig.len() != S::PARAMS.sig_size
+        {
+            return false;
+        }
         S::verify(prv, cad, sig)
     }
 }
@@ -788,9 +926,11 @@ impl Registry {
 
     /// Register a [`HashAlgorithm`].
     ///
-    /// Validates the algorithm name, rejects duplicates across all categories,
-    /// and verifies `hash_size > 0`, `use_kind == AlgUse::Hsh`, and
-    /// `hash == name`.
+    /// Enforces all Coz 1.0 hash registration invariants: valid name, valid
+    /// non-empty/non-`Unknown*` genus & family, `use_kind == AlgUse::Hsh`,
+    /// `is_symmetric == false`, `hash == name`, positive `hash_size`, exact
+    /// `hash_size_b64`, zero key/signature sizes, no curve, and no duplicate
+    /// registration across any category.
     pub fn register_hash<H: HashAlgorithm>(&mut self) -> Result<&mut Self> {
         self.register_hash_arc(Arc::new(HashAdapter::<H>(PhantomData)))
     }
@@ -803,21 +943,35 @@ impl Registry {
     fn register_hash_arc(&mut self, alg: Arc<dyn DynHashAlg>) -> Result<&mut Self> {
         let p = alg.params();
         validate_alg_name(p.name)?;
-        if p.use_kind != AlgUse::Hsh {
+        validate_genus_family(p.name, p.genus, p.family)?;
+        if p.use_kind != AlgUse::Hsh || p.is_symmetric {
             return Err(Error::UnknownAlg(format!(
-                "hash alg `{}` must have use `hsh`",
+                "hash alg `{}` must have use `hsh` and not be symmetric",
                 p.name
             )));
         }
-        if !p.hash.is_empty() && p.hash != p.name {
+        if p.hash != p.name {
             return Err(Error::UnknownAlg(format!(
                 "hash alg `{}` has hash `{}`, want itself",
                 p.name, p.hash
             )));
         }
-        if p.hash_size == 0 {
+        if p.hash_size == 0 || p.hash_size_b64 != b64_encoded_len(p.hash_size) {
             return Err(Error::UnknownAlg(format!(
-                "hash alg `{}` must have positive hash_size",
+                "hash alg `{}` has invalid hash_size/hash_size_b64",
+                p.name
+            )));
+        }
+        if p.pub_size != 0
+            || p.pub_size_b64 != 0
+            || p.prv_size != 0
+            || p.prv_size_b64 != 0
+            || p.sig_size != 0
+            || p.sig_size_b64 != 0
+            || p.curve.is_some()
+        {
+            return Err(Error::UnknownAlg(format!(
+                "hash alg `{}` must not declare key, signature, or curve parameters",
                 p.name
             )));
         }
@@ -833,21 +987,47 @@ impl Registry {
 
     /// Register an asymmetric [`SigningAlgorithm`].
     ///
-    /// The algorithm's associated hash (`A::PARAMS.hash`) must already be
-    /// registered in `self`.
+    /// Enforces Coz 1.0 registration invariants: valid name/genus/family,
+    /// non-`SHA` family, `A::PARAMS.hash == A::Hash::PARAMS.name`, matching
+    /// registered hash & `hash_size`, positive key/signature sizes, exact
+    /// `*_b64` sizes, and no duplicate name.
     pub fn register_sig<A: SigningAlgorithm>(&mut self) -> Result<&mut Self> {
         let p = A::PARAMS;
         validate_alg_name(p.name)?;
+        validate_genus_family(p.name, p.genus, p.family)?;
         if p.use_kind != AlgUse::Sig || p.is_symmetric {
             return Err(Error::UnknownAlg(format!(
                 "signing alg `{}` must be asymmetric `sig`",
                 p.name
             )));
         }
-        if !self.hashes.contains_key(p.hash) {
+        if p.family == FamAlg::Sha || p.family.as_str() == "SHA" {
+            return Err(Error::UnknownAlg(format!(
+                "signing alg `{}` cannot use hash family `SHA`",
+                p.name
+            )));
+        }
+        if p.hash != A::Hash::PARAMS.name {
+            return Err(Error::UnknownAlg(format!(
+                "signing alg `{}` params hash `{}` disagrees with associated Hash `{}`",
+                p.name,
+                p.hash,
+                A::Hash::PARAMS.name
+            )));
+        }
+        let Some(reg_hash) = self.hashes.get(p.hash) else {
             return Err(Error::UnknownAlg(format!(
                 "signing alg `{}` references unregistered hash `{}`",
                 p.name, p.hash
+            )));
+        };
+        if p.hash_size != reg_hash.params().hash_size || p.hash_size != A::Hash::PARAMS.hash_size {
+            return Err(Error::UnknownAlg(format!(
+                "signing alg `{}` hash_size {} disagrees with hash `{}` size {}",
+                p.name,
+                p.hash_size,
+                p.hash,
+                reg_hash.params().hash_size
             )));
         }
         if p.pub_size == 0 || p.prv_size == 0 || p.sig_size == 0 {
@@ -856,9 +1036,13 @@ impl Registry {
                 p.name
             )));
         }
-        if p.family == FamAlg::Sha {
+        if p.hash_size_b64 != b64_encoded_len(p.hash_size)
+            || p.pub_size_b64 != b64_encoded_len(p.pub_size)
+            || p.prv_size_b64 != b64_encoded_len(p.prv_size)
+            || p.sig_size_b64 != b64_encoded_len(p.sig_size)
+        {
             return Err(Error::UnknownAlg(format!(
-                "signing alg `{}` cannot use hash family `SHA`",
+                "signing alg `{}` has inconsistent b64 sizes",
                 p.name
             )));
         }
@@ -875,22 +1059,48 @@ impl Registry {
 
     /// Register a [`SymmetricAlgorithm`].
     ///
-    /// The algorithm's associated hash (`S::PARAMS.hash`) must already be
-    /// registered in `self`, and `prv_size` must be at least
-    /// [`MIN_SYM_PRV_SIZE`].
+    /// Enforces Coz 1.0 registration invariants: valid name/genus/family,
+    /// `S::PARAMS.hash == S::Hash::PARAMS.name`, registered hash supports
+    /// HMAC with matching `hash_size`, `prv_size >= MIN_SYM_PRV_SIZE`,
+    /// positive `sig_size`, zero `pub_size`, no curve, exact `*_b64` sizes,
+    /// and no duplicate name.
     pub fn register_sym<S: SymmetricAlgorithm>(&mut self) -> Result<&mut Self> {
         let p = S::PARAMS;
         validate_alg_name(p.name)?;
+        validate_genus_family(p.name, p.genus, p.family)?;
         if p.use_kind != AlgUse::Sig || !p.is_symmetric {
             return Err(Error::UnknownAlg(format!(
                 "symmetric alg `{}` must be symmetric `sig`",
                 p.name
             )));
         }
-        if !self.hashes.contains_key(p.hash) {
+        if p.hash != S::Hash::PARAMS.name {
+            return Err(Error::UnknownAlg(format!(
+                "symmetric alg `{}` params hash `{}` disagrees with associated Hash `{}`",
+                p.name,
+                p.hash,
+                S::Hash::PARAMS.name
+            )));
+        }
+        let Some(reg_hash) = self.hashes.get(p.hash) else {
             return Err(Error::UnknownAlg(format!(
                 "symmetric alg `{}` references unregistered hash `{}`",
                 p.name, p.hash
+            )));
+        };
+        if !reg_hash.supports_hmac() {
+            return Err(Error::UnknownAlg(format!(
+                "symmetric alg `{}` hash `{}` does not support HMAC",
+                p.name, p.hash
+            )));
+        }
+        if p.hash_size != reg_hash.params().hash_size || p.hash_size != S::Hash::PARAMS.hash_size {
+            return Err(Error::UnknownAlg(format!(
+                "symmetric alg `{}` hash_size {} disagrees with hash `{}` size {}",
+                p.name,
+                p.hash_size,
+                p.hash,
+                reg_hash.params().hash_size
             )));
         }
         if p.prv_size < MIN_SYM_PRV_SIZE {
@@ -899,9 +1109,18 @@ impl Registry {
                 p.name
             )));
         }
-        if p.sig_size == 0 || p.pub_size != 0 {
+        if p.sig_size == 0 || p.pub_size != 0 || p.pub_size_b64 != 0 || p.curve.is_some() {
             return Err(Error::UnknownAlg(format!(
-                "symmetric alg `{}` must have positive sig_size and zero pub_size",
+                "symmetric alg `{}` must have positive sig_size, zero pub_size, and no curve",
+                p.name
+            )));
+        }
+        if p.hash_size_b64 != b64_encoded_len(p.hash_size)
+            || p.prv_size_b64 != b64_encoded_len(p.prv_size)
+            || p.sig_size_b64 != b64_encoded_len(p.sig_size)
+        {
+            return Err(Error::UnknownAlg(format!(
+                "symmetric alg `{}` has inconsistent b64 sizes",
                 p.name
             )));
         }
@@ -1050,20 +1269,6 @@ impl HashAlg {
     #[must_use]
     pub const fn digest_size_b64(self) -> usize {
         self.params().hash_size_b64
-    }
-
-    /// Hash bytes using SHA-2 (compatibility helper; full 11-hash dispatch lands
-    /// in `algs::hash`).
-    #[cfg(feature = "sha2")]
-    #[must_use]
-    pub fn hash_bytes(self, data: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Sha224 => sha2::Sha224::digest(data).to_vec(),
-            Self::Sha256 => Sha256::digest(data).to_vec(),
-            Self::Sha384 => Sha384::digest(data).to_vec(),
-            Self::Sha512 => Sha512::digest(data).to_vec(),
-            _ => Vec::new(),
-        }
     }
 }
 
@@ -1323,6 +1528,7 @@ impl<'de> Deserialize<'de> for SigAlg {
 
 /// Any built-in Coz 1.0 algorithm (signing or hashing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum AnyAlg {
     /// A built-in signing algorithm.
     Sig(SigAlg),
@@ -1383,6 +1589,19 @@ impl FromStr for AnyAlg {
             return Ok(Self::Hash(hsh));
         }
         Err(Error::UnknownAlg(format!("unknown alg `{s}`")))
+    }
+}
+
+impl Serialize for AnyAlg {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for AnyAlg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(de::Error::custom)
     }
 }
 
@@ -1596,6 +1815,35 @@ mod tests {
     use super::*;
     use crate::ErrorCode;
 
+    /// Deterministic test-only CSPRNG implementing `TryRng + TryCryptoRng`.
+    struct TestCryptoRng(u8);
+
+    impl TryRng for TestCryptoRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> core::result::Result<u32, Infallible> {
+            let mut b = [0u8; 4];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u32::from_le_bytes(b))
+        }
+
+        fn try_next_u64(&mut self) -> core::result::Result<u64, Infallible> {
+            let mut b = [0u8; 8];
+            self.try_fill_bytes(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Infallible> {
+            for byte in dst {
+                *byte = self.0;
+                self.0 = self.0.wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for TestCryptoRng {}
+
     struct DummyHash;
     impl HashAlgorithm for DummyHash {
         const PARAMS: AlgParams = AlgParams::hash(
@@ -1617,6 +1865,26 @@ mod tests {
                 .chain(data.iter())
                 .fold(0u8, |a, &b| a.wrapping_add(b));
             Ok(vec![acc, key.len() as u8, data.len() as u8, acc ^ 0x5a])
+        }
+    }
+
+    struct NonHmacHash;
+    impl HashAlgorithm for NonHmacHash {
+        const PARAMS: AlgParams = AlgParams::hash(
+            "NO-HMAC-HSH",
+            GenAlg::Custom("TEST"),
+            FamAlg::Custom("TEST"),
+            4,
+        );
+
+        fn hash(data: &[u8]) -> Vec<u8> {
+            vec![data.len() as u8; 4]
+        }
+    }
+
+    impl HmacHashAlgorithm for NonHmacHash {
+        fn hmac(_key: &[u8], _data: &[u8]) -> Result<Vec<u8>> {
+            Ok(vec![0; 4])
         }
     }
 
@@ -1647,7 +1915,11 @@ mod tests {
             Ok(prv.iter().map(|b| b ^ 0xaa).collect())
         }
 
-        fn sign(prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
+        fn sign_with_rng<R: Rng + CryptoRng>(
+            prv: &[u8],
+            cad: &[u8],
+            _rng: &mut R,
+        ) -> Result<Vec<u8>> {
             Ok(prv
                 .iter()
                 .enumerate()
@@ -1657,7 +1929,10 @@ mod tests {
 
         fn verify(pub_key: &[u8], cad: &[u8], sig: &[u8]) -> bool {
             let prv: Vec<u8> = pub_key.iter().map(|b| b ^ 0xaa).collect();
-            Self::sign(&prv, cad).map(|s| s == sig).unwrap_or(false)
+            let mut rng = TestCryptoRng(0);
+            Self::sign_with_rng(&prv, cad, &mut rng)
+                .map(|s| s == sig)
+                .unwrap_or(false)
         }
     }
 
@@ -1684,6 +1959,7 @@ mod tests {
         }
     }
 
+    // Invalid registration fixtures
     struct BadReservedHash;
     impl HashAlgorithm for BadReservedHash {
         const PARAMS: AlgParams =
@@ -1715,6 +1991,175 @@ mod tests {
 
         fn hash(_: &[u8]) -> Vec<u8> {
             vec![0; 4]
+        }
+    }
+
+    struct BadB64Hash;
+    impl HashAlgorithm for BadB64Hash {
+        const PARAMS: AlgParams = AlgParams {
+            hash_size_b64: 99,
+            ..AlgParams::hash("BAD-B64-HSH", GenAlg::Sha2, FamAlg::Sha, 4)
+        };
+
+        fn hash(_: &[u8]) -> Vec<u8> {
+            vec![0; 4]
+        }
+    }
+
+    struct BadNonZeroPubHash;
+    impl HashAlgorithm for BadNonZeroPubHash {
+        const PARAMS: AlgParams = AlgParams {
+            pub_size: 32,
+            ..AlgParams::hash("BAD-PUB-HSH", GenAlg::Sha2, FamAlg::Sha, 4)
+        };
+
+        fn hash(_: &[u8]) -> Vec<u8> {
+            vec![0; 4]
+        }
+    }
+
+    struct BadEmptyGenusHash;
+    impl HashAlgorithm for BadEmptyGenusHash {
+        const PARAMS: AlgParams =
+            AlgParams::hash("BAD-GEN-HSH", GenAlg::Custom(""), FamAlg::Sha, 4);
+
+        fn hash(_: &[u8]) -> Vec<u8> {
+            vec![0; 4]
+        }
+    }
+
+    struct BadUnknownFamilyHash;
+    impl HashAlgorithm for BadUnknownFamilyHash {
+        const PARAMS: AlgParams =
+            AlgParams::hash("BAD-FAM-HSH", GenAlg::Sha2, FamAlg::Custom("UnknownFam"), 4);
+
+        fn hash(_: &[u8]) -> Vec<u8> {
+            vec![0; 4]
+        }
+    }
+
+    struct SplitHashSig;
+    impl SigningAlgorithm for SplitHashSig {
+        const PARAMS: AlgParams = AlgParams::signing(
+            "SPLIT-SIG",
+            GenAlg::Custom("TEST"),
+            FamAlg::Custom("TEST"),
+            None,
+            "NO-HMAC-HSH", // Disagrees with `type Hash = DummyHash` ("TEST-HSH")
+            4,
+            8,
+            8,
+            8,
+        );
+
+        type Hash = DummyHash;
+
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+            Ok((vec![0; 8], vec![0; 8]))
+        }
+
+        fn derive_public(_: &[u8]) -> Result<Vec<u8>> {
+            Ok(vec![0; 8])
+        }
+
+        fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> Result<Vec<u8>> {
+            Ok(vec![0; 8])
+        }
+
+        fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+    }
+
+    struct CustomShaFamilySig;
+    impl SigningAlgorithm for CustomShaFamilySig {
+        const PARAMS: AlgParams = AlgParams::signing(
+            "BAD-SHA-SIG",
+            GenAlg::Custom("TEST"),
+            FamAlg::Custom("SHA"),
+            None,
+            "TEST-HSH",
+            4,
+            8,
+            8,
+            8,
+        );
+
+        type Hash = DummyHash;
+
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+            Ok((vec![0; 8], vec![0; 8]))
+        }
+
+        fn derive_public(_: &[u8]) -> Result<Vec<u8>> {
+            Ok(vec![0; 8])
+        }
+
+        fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> Result<Vec<u8>> {
+            Ok(vec![0; 8])
+        }
+
+        fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+    }
+
+    struct BadB64Sig;
+    impl SigningAlgorithm for BadB64Sig {
+        const PARAMS: AlgParams = AlgParams {
+            sig_size_b64: 999,
+            ..AlgParams::signing(
+                "BAD-B64-SIG",
+                GenAlg::Custom("TEST"),
+                FamAlg::Custom("TEST"),
+                None,
+                "TEST-HSH",
+                4,
+                8,
+                8,
+                8,
+            )
+        };
+
+        type Hash = DummyHash;
+
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+            Ok((vec![0; 8], vec![0; 8]))
+        }
+
+        fn derive_public(_: &[u8]) -> Result<Vec<u8>> {
+            Ok(vec![0; 8])
+        }
+
+        fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> Result<Vec<u8>> {
+            Ok(vec![0; 8])
+        }
+
+        fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+    }
+
+    struct SymOnNonHmac;
+    impl SymmetricAlgorithm for SymOnNonHmac {
+        const PARAMS: AlgParams = AlgParams::symmetric(
+            "SYM-NO-HMAC",
+            GenAlg::Hmac,
+            FamAlg::Symmetric,
+            "NO-HMAC-HSH",
+            4,
+            32,
+            4,
+        );
+
+        type Hash = NonHmacHash;
+
+        fn sign(_: &[u8], _: &[u8]) -> Result<Vec<u8>> {
+            Ok(vec![0; 4])
+        }
+
+        fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool {
+            false
         }
     }
 
@@ -1750,7 +2195,10 @@ mod tests {
             assert_eq!(p.hash, p.name);
             assert_eq!(p.hash_size_b64, b64_encoded_len(p.hash_size));
             assert_eq!(p.name.parse::<HashAlg>().unwrap(), h);
-            assert_eq!(p.name.parse::<AnyAlg>().unwrap(), AnyAlg::Hash(h));
+            let any = p.name.parse::<AnyAlg>().unwrap();
+            assert_eq!(any, AnyAlg::Hash(h));
+            let json = serde_json::to_string(&any).unwrap();
+            assert_eq!(serde_json::from_str::<AnyAlg>(&json).unwrap(), any);
         }
     }
 
@@ -1767,38 +2215,63 @@ mod tests {
             assert_eq!(p.prv_size_b64, b64_encoded_len(p.prv_size));
             assert_eq!(p.sig_size_b64, b64_encoded_len(p.sig_size));
             assert_eq!(p.name.parse::<SigAlg>().unwrap(), s);
-            assert_eq!(p.name.parse::<AnyAlg>().unwrap(), AnyAlg::Sig(s));
+            let any = p.name.parse::<AnyAlg>().unwrap();
+            assert_eq!(any, AnyAlg::Sig(s));
+            let json = serde_json::to_string(&any).unwrap();
+            assert_eq!(serde_json::from_str::<AnyAlg>(&json).unwrap(), any);
         }
     }
 
     #[test]
-    fn registry_registration_and_dispatch() {
+    fn registry_invariants_and_boundary_guards() {
         let mut reg = Registry::new();
+
         // Registering sig before its hash must fail.
         assert_eq!(
             reg.register_sig::<DummySig>().unwrap_err().code(),
             ErrorCode::UnknownAlg
         );
-        // Reserved names rejected.
-        assert_eq!(
-            reg.register_hash::<BadReservedHash>().unwrap_err().code(),
-            ErrorCode::UnknownAlg
-        );
-        assert_eq!(
-            reg.register_hash::<BadColonHash>().unwrap_err().code(),
-            ErrorCode::UnknownAlg
-        );
-        assert_eq!(
-            reg.register_hash::<BadUnknownHash>().unwrap_err().code(),
-            ErrorCode::UnknownAlg
-        );
+        // Reserved names, bad b64 sizes, non-zero pub, empty/Unknown genus/family rejected.
+        for res in [
+            reg.register_hash::<BadReservedHash>(),
+            reg.register_hash::<BadColonHash>(),
+            reg.register_hash::<BadUnknownHash>(),
+            reg.register_hash::<BadB64Hash>(),
+            reg.register_hash::<BadNonZeroPubHash>(),
+            reg.register_hash::<BadEmptyGenusHash>(),
+            reg.register_hash::<BadUnknownFamilyHash>(),
+        ] {
+            assert_eq!(res.unwrap_err().code(), ErrorCode::UnknownAlg);
+        }
 
+        // Register an HMAC-capable hash and a non-HMAC hash.
         reg.register_hmac_hash::<DummyHash>().unwrap();
+        reg.register_hash::<NonHmacHash>().unwrap();
+
         // Duplicate registration rejected.
         assert_eq!(
             reg.register_hash::<DummyHash>().unwrap_err().code(),
             ErrorCode::UnknownAlg
         );
+
+        // Split-hash, custom "SHA" family, bad b64 sig sizes, and missing HMAC rejected.
+        assert_eq!(
+            reg.register_sig::<SplitHashSig>().unwrap_err().code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            reg.register_sig::<CustomShaFamilySig>().unwrap_err().code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            reg.register_sig::<BadB64Sig>().unwrap_err().code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            reg.register_sym::<SymOnNonHmac>().unwrap_err().code(),
+            ErrorCode::UnknownAlg
+        );
+
         reg.register_sig::<DummySig>().unwrap();
         reg.register_sym::<DummySym>().unwrap();
 
@@ -1809,26 +2282,59 @@ mod tests {
         assert!(!reg.is_symmetric("TEST-SIG"));
 
         let h = reg.hash("TEST-HSH").unwrap();
+        assert!(h.supports_hmac());
         assert_eq!(h.hash(b"abc"), vec![3, 3, 3, 3]);
         assert_eq!(h.hmac(b"k", b"abc").unwrap().unwrap().len(), 4);
+        assert!(!reg.hash("NO-HMAC-HSH").unwrap().supports_hmac());
 
         let s = reg.sig("TEST-SIG").unwrap();
-        let (prv, pub_k) = s
-            .generate_with_fill(&mut |buf| {
-                for (i, b) in buf.iter_mut().enumerate() {
-                    *b = i as u8;
-                }
-            })
-            .unwrap();
-        let sig = s.sign(&prv, b"cad").unwrap();
+        let mut rng = TestCryptoRng(1);
+        let (prv, pub_k) = s.generate(&mut rng).unwrap();
+        let sig = s.sign_with_rng(&prv, b"cad", &mut rng).unwrap();
         assert!(s.verify(&pub_k, b"cad", &sig));
         assert!(!s.verify(&pub_k, b"bad", &sig));
 
+        // Boundary length guards on DynSigAlg.
+        assert_eq!(
+            s.derive_public(&[0u8; 3]).unwrap_err().code(),
+            ErrorCode::Key
+        );
+        assert_eq!(
+            s.sign_with_rng(&[0u8; 3], b"cad", &mut rng)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Key
+        );
+        assert_eq!(
+            s.sign_with_pub_and_rng(&[0u8; 3], &pub_k, b"cad", &mut rng)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Key
+        );
+        // Wrong-length pub_key in sign_with_pub_and_rng falls back cleanly to sign_with_rng.
+        let sig_fb = s
+            .sign_with_pub_and_rng(&prv, &[0u8; 1], b"cad", &mut rng)
+            .unwrap();
+        assert_eq!(sig_fb, sig);
+        assert!(!s.verify(&[0u8; 3], b"cad", &sig));
+        assert!(!s.verify(&pub_k, b"cad", &[0u8; 3]));
+
+        // Boundary length guards on DynSymAlg.
         let sym = reg.sym("TEST-SYM").unwrap();
-        let sprv = sym.generate_with_fill(&mut |buf| buf.fill(0x55)).unwrap();
+        let sprv = sym.generate(&mut rng).unwrap();
         let ssig = sym.sign(&sprv, b"cad").unwrap();
         assert!(sym.verify(&sprv, b"cad", &ssig));
         assert!(!sym.verify(&sprv, b"bad", &ssig));
+        assert_eq!(
+            sym.sign(&[0u8; 8], b"cad").unwrap_err().code(),
+            ErrorCode::Key
+        );
+        assert_eq!(
+            sym.hmac(&[0u8; 8], b"cad").unwrap_err().code(),
+            ErrorCode::Key
+        );
+        assert!(!sym.verify(&[0u8; 8], b"cad", &ssig));
+        assert!(!sym.verify(&sprv, b"cad", &[0u8; 1]));
     }
 
     #[cfg(feature = "sha2")]

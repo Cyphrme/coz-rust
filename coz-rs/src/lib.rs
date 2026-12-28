@@ -1,17 +1,19 @@
 //! # Coz
 //!
-//! A Rust implementation of the [Coz](https://github.com/Cyphrme/Coz)
-//! cryptographic JSON messaging specification.
+//! A Rust implementation of the [Coz 1.0](https://github.com/Cyphrme/Coz)
+//! cryptographic JSON messaging specification (`#![no_std]` + `alloc`,
+//! `#![forbid(unsafe_code)]`).
 //!
 //! ## Example
 //!
 //! ```ignore
-//! use coz::{SigningKey, ES256, PayBuilder};
+//! use coz_rs::{SigningKey, ES256, PayBuilder};
 //!
-//! let key = SigningKey::<ES256>::generate();
+//! let key = SigningKey::<ES256>::generate()?;
 //! let coz = PayBuilder::new()
 //!     .msg("Hello, Coz!")
 //!     .sign(&key)?;
+//! assert!(key.verifying_key().verify_coz(&coz)?);
 //! ```
 
 #![no_std]
@@ -30,21 +32,23 @@ pub mod canon;
 pub mod coz;
 pub mod digest;
 pub mod error;
-#[cfg(all(test, feature = "sha2"))]
+#[cfg(all(test, feature = "ecdsa", feature = "ed25519"))]
 mod golden;
 pub mod key;
+#[allow(dead_code)] // Legacy helpers `check_time`/`check_pay_times` remain in `raw.rs`.
 mod raw;
 pub mod revoke;
-#[cfg(feature = "std")]
-mod strict;
 pub mod timestamp;
 
 pub use alg::{
-    Alg, AlgParams, AlgUse, Algorithm, AnyAlg, Curve, DynCryptoRng, DynHashAlg, DynSigAlg,
-    DynSymAlg, ES256, ES384, ES512, Ed25519, FamAlg, GenAlg, HashAlg, HashAlgorithm, HashStreamer,
-    HmacHashAlgorithm, MIN_SYM_PRV_SIZE, Registry, SigAlg, SigningAlgorithm, SymmetricAlgorithm,
-    b64_encoded_len, validate_alg_name,
+    AlgParams, AlgUse, AnyAlg, Curve, DynCryptoRng, DynHashAlg, DynSigAlg, DynSymAlg, FamAlg,
+    GenAlg, HashAlg, HashAlgorithm, HashStreamer, HmacHashAlgorithm, MIN_SYM_PRV_SIZE, Registry,
+    SigAlg, SigningAlgorithm, SymmetricAlgorithm, b64_encoded_len, validate_alg_name,
 };
+#[cfg(feature = "ecdsa")]
+pub use algs::ecdsa::{ES256, ES384, ES512};
+#[cfg(feature = "ed25519")]
+pub use algs::ed25519::Ed25519;
 #[cfg(feature = "blake3")]
 pub use algs::hash::Blake3;
 #[cfg(feature = "sha3")]
@@ -57,16 +61,18 @@ pub use ::digest as digest_traits;
 pub use base64ct;
 pub use canon::{
     CZD_CANON, Cad, Czd, KEY_CANON, canon, canonical, canonical_hash, canonical_hash_for_alg,
-    check_unique_members, czd_for_alg,
+    canonical_hash_with_hash, check_json_value, check_unique_members, compact_object, czd_for_alg,
+    gen_czd_with_hash,
 };
-pub use coz::{Coz, CozJson, Pay, PayBuilder, sign_json, verify_json};
+pub use coz::{Coz, DEFAULT_MAX_RVK_SIZE, Meta, Pay, PayBuilder};
 pub use digest::{ExternalDigest, parse_digest};
 pub use error::{Error, ErrorCode, Result};
-pub use key::{
-    KeyPair, SigningKey, Thumbprint, VerifyingKey, compute_thumbprint_for_alg,
-    signing_key_from_bytes,
+pub use key::{Key, SigningKey, Thumbprint, VerifyingKey};
+#[cfg(feature = "std")]
+pub use revoke::revoke;
+pub use revoke::{
+    REVOKE_PUB_MAX, RVK_MAX_SIZE, is_valid_rvk, revoke_with_rng, validate_revoke_size,
 };
-pub use revoke::{RVK_MAX_SIZE, is_valid_rvk, revoke, revoke_json, validate_revoke_size};
 #[cfg(feature = "sha2")]
 pub use sha2;
 pub use timestamp::{MAX_SAFE_TIMESTAMP, Timestamp};

@@ -1,9 +1,18 @@
-//! Key types for Coz cryptographic operations.
+//! Coz 1.0 key types, lifecycle validation, signing, verification, and revocation.
 //!
-//! This module provides [`SigningKey`] and [`VerifyingKey`] types that wrap
-//! RustCrypto implementations and add Coz-specific functionality like
-//! thumbprint calculation.
+//! This module provides:
+//! - [`Thumbprint`]: canonical key thumbprint (`H({"alg":"...","pub":"..."})` for
+//!   asymmetric keys; `HMAC(prv, {"alg":"..."})` for symmetric keys)
+//! - [`Key`]: wire-level Coz 1.0 key with strict JSON parsing
+//!   ([`Key::from_json_bytes`]), atomic consistency checks ([`Key::consistent`]),
+//!   full Coz 1.0 verification ([`Key::verify_coz`]), payload signing
+//!   ([`Key::sign_pay`], [`Key::sign_pay_raw`], [`Key::sign_pay_json`],
+//!   [`Key::sign_coz`]), and revocation ([`Key::revoke`], [`Key::revoke_with_key`])
+//! - [`SigningKey`] & [`VerifyingKey`]: strongly typed compile-time keys
+//!   parameterized over any [`SigningAlgorithm`], with zeroized private key
+//!   bytes and built-in revocation tracking
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,43 +20,125 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use rand_core::{CryptoRng, Rng};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::alg::Algorithm;
+use crate::alg::{
+    DynCryptoRng, DynHashAlg, DynSigAlg, DynSymAlg, HashAlgorithm, MIN_SYM_PRV_SIZE, Registry,
+    SigningAlgorithm,
+};
+use crate::b64::{self, NonEmptyB64};
+use crate::canon::{gen_czd_with_hash, resolve_hash_alg};
+use crate::coz::{Coz, DEFAULT_MAX_RVK_SIZE, Pay, with_pointer};
+use crate::error::{Error, Result};
+use crate::raw;
+use crate::revoke::REVOKE_PUB_MAX;
+use crate::timestamp::Timestamp;
+
+/// Fixed public constant signed during [`Key::valid`] self-checks (matches
+/// `Cyphrme/Coz/key.go`).
+const VALID_TEST_MSG: &[u8] =
+    b"7AtyaCHO2BAG06z0W1tOQlZFWbhxGgqej4k9-HWP3DE-zshRbrE-69DIfgY704_FDYez7h_rEI1WQVKhv5Hd5Q";
+
+/// Deterministic stateful non-zero RNG (SplitMix64 counter stream) used
+/// *exclusively* in `#![no_std]` builds for [`Key::valid`]'s self-check over
+/// the fixed public constant `VALID_TEST_MSG`. Never used for key generation
+/// or user signing.
+#[cfg(not(feature = "std"))]
+struct NoStdSelfTestRng {
+    state: u64,
+}
+
+#[cfg(not(feature = "std"))]
+impl NoStdSelfTestRng {
+    const fn new() -> Self {
+        Self {
+            state: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    fn next_word(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl rand_core::TryRng for NoStdSelfTestRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
+        Ok(self.next_word() as u32)
+    }
+
+    fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
+        Ok(self.next_word())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Self::Error> {
+        for chunk in dst.chunks_mut(8) {
+            let word = self.next_word().to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "std"))]
+impl rand_core::TryCryptoRng for NoStdSelfTestRng {}
 
 // ============================================================================
 // Thumbprint
 // ============================================================================
 
-/// A key thumbprint - the hash of the canonical `{"alg":"...","pub":"..."}`.
+/// A Coz key thumbprint (`tmb`).
 ///
-/// Thumbprints uniquely identify keys. The hash algorithm is determined by
-/// the key's algorithm (e.g., ES256 → SHA-256, ES384 → SHA-384, ES512 → SHA-512).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// For asymmetric keys, `tmb` is the digest of canonical
+/// `{"alg":"<alg>","pub":"<b64ut(pub)>"}` under the algorithm's partner hash.
+/// For symmetric keys, `tmb` is `HMAC(prv, {"alg":"<alg>"})` under the
+/// algorithm's partner hash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[must_use = "thumbprints are unique key identifiers and should not be discarded"]
 pub struct Thumbprint(#[serde(with = "crate::b64")] Vec<u8>);
 
 impl Thumbprint {
-    /// Create a thumbprint from raw bytes.
+    /// Create a thumbprint from raw digest bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
 
-    /// Get the raw bytes of the thumbprint.
+    /// Borrow the raw bytes of the thumbprint.
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// Encode as b64ut string.
+    /// Consume and return the raw bytes of the thumbprint.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Convert to a validated [`NonEmptyB64`].
+    pub fn to_non_empty_b64(&self) -> Result<NonEmptyB64> {
+        NonEmptyB64::new(self.0.clone())
+    }
+
+    /// Encode as canonical unpadded `b64ut`.
+    #[must_use]
     pub fn to_b64(&self) -> String {
-        use base64ct::{Base64UrlUnpadded, Encoding};
-        Base64UrlUnpadded::encode_string(&self.0)
+        b64::encode(&self.0)
     }
 }
 
 impl fmt::Display for Thumbprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.to_b64())
+        f.write_str(&self.to_b64())
     }
 }
 
@@ -57,405 +148,1146 @@ impl AsRef<[u8]> for Thumbprint {
     }
 }
 
+/// Build canonical `{"alg":"<alg>","pub":"<b64ut>"}` and hash it with `hash`.
+fn asymmetric_thumbprint_bytes(
+    hash: &dyn DynHashAlg,
+    alg: &str,
+    pub_key: &[u8],
+) -> Result<Vec<u8>> {
+    let pub_b64 = b64::encode(pub_key);
+    let mut buf = Vec::with_capacity(20 + alg.len() + pub_b64.len());
+    buf.extend_from_slice(br#"{"alg":"#);
+    raw::encode_json_string(alg, &mut buf);
+    buf.extend_from_slice(br#","pub":""#);
+    buf.extend_from_slice(pub_b64.as_bytes());
+    buf.extend_from_slice(br#""}"#);
+    let digest = hash.hash(&buf);
+    if digest.is_empty() {
+        return Err(Error::UnknownAlg(format!(
+            "hash `{}` produced an empty digest",
+            hash.params().name
+        )));
+    }
+    Ok(digest)
+}
+
+/// Build canonical `{"alg":"<alg>","pub":"<b64ut>"}` and hash it with `A::Hash`.
+fn typed_asymmetric_thumbprint<A: SigningAlgorithm>(pub_key: &[u8]) -> Result<Thumbprint> {
+    let pub_b64 = b64::encode(pub_key);
+    let alg = A::PARAMS.name;
+    let mut buf = Vec::with_capacity(20 + alg.len() + pub_b64.len());
+    buf.extend_from_slice(br#"{"alg":"#);
+    raw::encode_json_string(alg, &mut buf);
+    buf.extend_from_slice(br#","pub":""#);
+    buf.extend_from_slice(pub_b64.as_bytes());
+    buf.extend_from_slice(br#""}"#);
+    let digest = <A::Hash as HashAlgorithm>::hash(&buf);
+    if digest.is_empty() {
+        return Err(Error::UnknownAlg(format!(
+            "hash `{}` produced an empty digest",
+            A::Hash::PARAMS.name
+        )));
+    }
+    Ok(Thumbprint::from_bytes(digest))
+}
+
+/// Compute symmetric thumbprint: `HMAC(prv, {"alg":"<alg>"})`.
+fn symmetric_thumbprint_bytes(
+    sym: &dyn DynSymAlg,
+    alg: &str,
+    prv: &[u8],
+    pub_key: Option<&[u8]>,
+    fn_name: &str,
+) -> Result<Thumbprint> {
+    if pub_key.is_some_and(|p| !p.is_empty()) {
+        return Err(Error::InvalidKey(format!(
+            "{fn_name}: symmetric key must not have pub"
+        )));
+    }
+    let params = sym.params();
+    if prv.len() != params.prv_size {
+        return Err(Error::InvalidKey(format!(
+            "{fn_name}: incorrect prv length for alg `{alg}`; expected {}, given {}",
+            params.prv_size,
+            prv.len()
+        )));
+    }
+    if prv.len() < MIN_SYM_PRV_SIZE {
+        return Err(Error::InvalidKey(format!(
+            "{fn_name}: symmetric prv must be at least {MIN_SYM_PRV_SIZE} bytes, given {}",
+            prv.len()
+        )));
+    }
+    let mut buf = Vec::with_capacity(10 + alg.len());
+    buf.extend_from_slice(br#"{"alg":"#);
+    raw::encode_json_string(alg, &mut buf);
+    buf.push(b'}');
+    let mac = sym.hmac(prv, &buf)?;
+    if mac.is_empty() {
+        return Err(Error::UnknownAlg(format!(
+            "{fn_name}: symmetric alg `{alg}` produced an empty thumbprint"
+        )));
+    }
+    Ok(Thumbprint::from_bytes(mac))
+}
+
 // ============================================================================
-/// Algorithm-specific key operations.
+// Wire Coz 1.0 Key
+// ============================================================================
+
+/// Wire-level Coz 1.0 key.
 ///
-/// This module provides the internal trait used for algorithm dispatch.
-/// It is public to allow downstream crates to specify trait bounds.
-pub mod ops {
-    #[cfg(feature = "ecdsa")]
-    use alloc::vec;
-    #[cfg(any(feature = "ecdsa", feature = "ed25519"))]
-    use alloc::vec::Vec;
-    #[cfg(feature = "ecdsa")]
-    use p256::elliptic_curve::Generate;
+/// Standard Coz key fields in canonical serialization order:
+/// `alg`, `prv`, `now`, `tag`, `rvk`, `tmb`, `typ`, `pub`.
+///
+/// Private key bytes are wrapped in [`Zeroizing`] and wiped on drop; [`Debug`]
+/// redacts `prv`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Key {
+    /// Specific key algorithm (e.g. `"ES256"`, `"Ed25519"`).
+    pub alg: Option<String>,
+    /// Private key bytes (zeroized on drop).
+    pub prv: Option<Zeroizing<Vec<u8>>>,
+    /// Unix timestamp of key creation (`0..=2^53 - 1`).
+    pub now: Option<Timestamp>,
+    /// Human-readable, non-programmatic label (empty `""` allowed).
+    pub tag: Option<String>,
+    /// Unix timestamp of key revocation (`0` = active; `1..=2^53 - 1` = revoked).
+    pub rvk: Option<Timestamp>,
+    /// Key thumbprint (`b64ut` bytes).
+    pub tmb: Option<Thumbprint>,
+    /// Application-defined key type (empty `""` allowed).
+    pub typ: Option<String>,
+    /// Public key bytes (absent for symmetric keys).
+    pub pub_key: Option<Vec<u8>>,
+}
 
-    use super::*;
-
-    /// Trait for algorithm-specific key operations.
-    ///
-    /// This trait is implemented by each supported algorithm type
-    /// ([`ES256`], [`ES384`], [`ES512`], [`Ed25519`]) and provides
-    /// the underlying cryptographic operations.
-    pub trait KeyOps: Algorithm {
-        /// The inner signing key type for this algorithm.
-        type SigningKeyInner;
-        /// The inner verifying key type for this algorithm.
-        type VerifyingKeyInner;
-
-        /// Generate a new signing key using the provided RNG.
-        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner;
-        /// Extract the verifying key from a signing key.
-        fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner;
-        /// Reconstruct a verifying key from raw public key bytes.
-        fn verifying_key_from_bytes(bytes: &[u8]) -> Option<Self::VerifyingKeyInner>;
-        /// Reconstruct a signing key from raw private key bytes.
-        fn signing_key_from_bytes(bytes: &[u8]) -> Option<Self::SigningKeyInner>;
-        /// Extract the raw public key bytes from a verifying key.
-        fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8>;
-        /// Extract the raw private key bytes from a signing key.
-        fn private_key_bytes(sk: &Self::SigningKeyInner) -> Vec<u8>;
-        /// Sign a digest and return the signature bytes.
-        fn sign(sk: &Self::SigningKeyInner, digest: &[u8]) -> Vec<u8>;
-        /// Verify a signature over a digest.
-        fn verify(vk: &Self::VerifyingKeyInner, digest: &[u8], sig: &[u8]) -> bool;
-    }
-
-    // ES256
-    #[cfg(feature = "ecdsa")]
-    impl KeyOps for crate::alg::ES256 {
-        type SigningKeyInner = p256::ecdsa::SigningKey;
-        type VerifyingKeyInner = p256::ecdsa::VerifyingKey;
-
-        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p256::ecdsa::SigningKey::generate_from_rng(rng)
-        }
-
-        fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
-            *sk.verifying_key()
-        }
-
-        fn verifying_key_from_bytes(bytes: &[u8]) -> Option<Self::VerifyingKeyInner> {
-            // Bytes are uncompressed point without 0x04 prefix
-            let mut full = vec![0x04];
-            full.extend_from_slice(bytes);
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(&full).ok()
-        }
-
-        fn signing_key_from_bytes(bytes: &[u8]) -> Option<Self::SigningKeyInner> {
-            p256::ecdsa::SigningKey::from_slice(bytes).ok()
-        }
-
-        fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8> {
-            let point = vk.to_sec1_point(false);
-            point.as_bytes()[1..].to_vec()
-        }
-
-        fn private_key_bytes(sk: &Self::SigningKeyInner) -> Vec<u8> {
-            sk.to_bytes().to_vec()
-        }
-
-        fn sign(sk: &Self::SigningKeyInner, digest: &[u8]) -> Vec<u8> {
-            use p256::ecdsa::signature::hazmat::PrehashSigner;
-            // Use sign_prehash since digest is already hashed (cad = H(pay))
-            // Signer::sign() would re-hash, causing double-hashing
-            let sig: p256::ecdsa::Signature = match sk.sign_prehash(digest) {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
-            // Normalize to low-S for non-malleability (Coz spec requirement)
-            let normalized = sig.normalize_s();
-            normalized.to_bytes().to_vec()
-        }
-
-        fn verify(vk: &Self::VerifyingKeyInner, digest: &[u8], sig: &[u8]) -> bool {
-            use p256::ecdsa::signature::hazmat::PrehashVerifier;
-            let Ok(sig) = p256::ecdsa::Signature::from_slice(sig) else {
-                return false;
-            };
-            // Reject high-S signatures (Coz spec requires low-S only)
-            if sig.normalize_s() != sig {
-                return false;
-            }
-            // Use verify_prehash since digest is already hashed (cad = H(pay))
-            vk.verify_prehash(digest, &sig).is_ok()
-        }
-    }
-
-    // ES384
-    #[cfg(feature = "ecdsa")]
-    impl KeyOps for crate::alg::ES384 {
-        type SigningKeyInner = p384::ecdsa::SigningKey;
-        type VerifyingKeyInner = p384::ecdsa::VerifyingKey;
-
-        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p384::ecdsa::SigningKey::generate_from_rng(rng)
-        }
-
-        fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
-            *sk.verifying_key()
-        }
-
-        fn verifying_key_from_bytes(bytes: &[u8]) -> Option<Self::VerifyingKeyInner> {
-            let mut full = vec![0x04];
-            full.extend_from_slice(bytes);
-            p384::ecdsa::VerifyingKey::from_sec1_bytes(&full).ok()
-        }
-
-        fn signing_key_from_bytes(bytes: &[u8]) -> Option<Self::SigningKeyInner> {
-            p384::ecdsa::SigningKey::from_slice(bytes).ok()
-        }
-
-        fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8> {
-            let point = vk.to_sec1_point(false);
-            point.as_bytes()[1..].to_vec()
-        }
-
-        fn private_key_bytes(sk: &Self::SigningKeyInner) -> Vec<u8> {
-            sk.to_bytes().to_vec()
-        }
-
-        fn sign(sk: &Self::SigningKeyInner, digest: &[u8]) -> Vec<u8> {
-            use p384::ecdsa::signature::hazmat::PrehashSigner;
-            // Use sign_prehash since digest is already hashed (cad = H(pay))
-            let sig: p384::ecdsa::Signature = match sk.sign_prehash(digest) {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
-            // Normalize to low-S for non-malleability (Coz spec requirement)
-            let normalized = sig.normalize_s();
-            normalized.to_bytes().to_vec()
-        }
-
-        fn verify(vk: &Self::VerifyingKeyInner, digest: &[u8], sig: &[u8]) -> bool {
-            use p384::ecdsa::signature::hazmat::PrehashVerifier;
-            let Ok(sig) = p384::ecdsa::Signature::from_slice(sig) else {
-                return false;
-            };
-            // Reject high-S signatures (Coz spec requires low-S only)
-            if sig.normalize_s() != sig {
-                return false;
-            }
-            vk.verify_prehash(digest, &sig).is_ok()
-        }
-    }
-
-    // ES512
-    #[cfg(feature = "ecdsa")]
-    impl KeyOps for crate::alg::ES512 {
-        type SigningKeyInner = p521::ecdsa::SigningKey;
-        type VerifyingKeyInner = p521::ecdsa::VerifyingKey;
-
-        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            p521::ecdsa::SigningKey::generate_from_rng(rng)
-        }
-
-        fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
-            p521::ecdsa::VerifyingKey::from(sk)
-        }
-
-        fn verifying_key_from_bytes(bytes: &[u8]) -> Option<Self::VerifyingKeyInner> {
-            let mut full = vec![0x04];
-            full.extend_from_slice(bytes);
-            p521::ecdsa::VerifyingKey::from_sec1_bytes(&full).ok()
-        }
-
-        fn signing_key_from_bytes(bytes: &[u8]) -> Option<Self::SigningKeyInner> {
-            p521::ecdsa::SigningKey::from_slice(bytes).ok()
-        }
-
-        fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8> {
-            let point = vk.to_sec1_point(false);
-            point.as_bytes()[1..].to_vec()
-        }
-
-        fn private_key_bytes(sk: &Self::SigningKeyInner) -> Vec<u8> {
-            sk.to_bytes().to_vec()
-        }
-
-        fn sign(sk: &Self::SigningKeyInner, digest: &[u8]) -> Vec<u8> {
-            use p521::ecdsa::signature::hazmat::PrehashSigner;
-            // Use sign_prehash since digest is already hashed (cad = H(pay))
-            let sig: p521::ecdsa::Signature = match sk.sign_prehash(digest) {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
-            // Normalize to low-S for non-malleability (Coz spec requirement)
-            let normalized = sig.normalize_s();
-            normalized.to_bytes().to_vec()
-        }
-
-        fn verify(vk: &Self::VerifyingKeyInner, digest: &[u8], sig: &[u8]) -> bool {
-            use p521::ecdsa::signature::hazmat::PrehashVerifier;
-            let Ok(sig) = p521::ecdsa::Signature::from_slice(sig) else {
-                return false;
-            };
-            // Reject high-S signatures (Coz spec requires low-S only)
-            if sig.normalize_s() != sig {
-                return false;
-            }
-            vk.verify_prehash(digest, &sig).is_ok()
-        }
-    }
-
-    // Ed25519
-    //
-    // Verification follows Coz issue #16: `[8]R = [8]([s]B - [k]A)`, reject
-    // `S >= L`, accept non-canonical encodings and low-order `A` and `R`
-    // (ZIP-215, as implemented by `ed25519-zebra`).
-    #[cfg(feature = "ed25519")]
-    impl KeyOps for crate::alg::Ed25519 {
-        type SigningKeyInner = ed25519_zebra::SigningKey;
-        type VerifyingKeyInner = ed25519_zebra::VerificationKey;
-
-        fn generate_signing_key<R: Rng + CryptoRng>(rng: &mut R) -> Self::SigningKeyInner {
-            let mut seed = [0u8; 32];
-            rng.fill_bytes(&mut seed);
-            ed25519_zebra::SigningKey::from(seed)
-        }
-
-        fn verifying_key_from_signing(sk: &Self::SigningKeyInner) -> Self::VerifyingKeyInner {
-            sk.verification_key()
-        }
-
-        fn verifying_key_from_bytes(bytes: &[u8]) -> Option<Self::VerifyingKeyInner> {
-            // Only bytes that do not decode to a curve point are refused.
-            ed25519_zebra::VerificationKey::try_from(bytes).ok()
-        }
-
-        fn signing_key_from_bytes(bytes: &[u8]) -> Option<Self::SigningKeyInner> {
-            ed25519_zebra::SigningKey::try_from(bytes).ok()
-        }
-
-        fn public_key_bytes(vk: &Self::VerifyingKeyInner) -> Vec<u8> {
-            vk.as_ref().to_vec()
-        }
-
-        fn private_key_bytes(sk: &Self::SigningKeyInner) -> Vec<u8> {
-            sk.to_bytes().to_vec()
-        }
-
-        fn sign(sk: &Self::SigningKeyInner, msg: &[u8]) -> Vec<u8> {
-            sk.sign(msg).to_bytes().to_vec()
-        }
-
-        fn verify(vk: &Self::VerifyingKeyInner, msg: &[u8], sig: &[u8]) -> bool {
-            let Ok(sig) = ed25519_zebra::Signature::from_slice(sig) else {
-                return false;
-            };
-            vk.verify(&sig, msg).is_ok()
-        }
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Key")
+            .field("alg", &self.alg)
+            .field("prv", &self.prv.as_ref().map(|_| "[REDACTED]"))
+            .field("now", &self.now)
+            .field("tag", &self.tag)
+            .field("rvk", &self.rvk)
+            .field("tmb", &self.tmb)
+            .field("typ", &self.typ)
+            .field("pub_key", &self.pub_key.as_ref().map(|p| b64::encode(p)))
+            .finish()
     }
 }
 
-use ops::KeyOps;
+impl Serialize for Key {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut count = 0usize;
+        if self.alg.is_some() {
+            count += 1;
+        }
+        if self.prv.is_some() {
+            count += 1;
+        }
+        if self.now.is_some() {
+            count += 1;
+        }
+        if self.tag.is_some() {
+            count += 1;
+        }
+        if self.rvk.is_some() {
+            count += 1;
+        }
+        if self.tmb.is_some() {
+            count += 1;
+        }
+        if self.typ.is_some() {
+            count += 1;
+        }
+        if self.pub_key.is_some() {
+            count += 1;
+        }
 
-// ============================================================================
-// SigningKey
-// ============================================================================
-
-/// A signing key that can sign messages.
-///
-/// This wraps the algorithm-specific signing key and caches the thumbprint.
-/// The type parameter `A` must be one of the supported algorithms:
-/// [`ES256`], [`ES384`], [`ES512`], or [`Ed25519`].
-pub struct SigningKey<A: Algorithm>
-where
-    A: KeyOps,
-{
-    inner: A::SigningKeyInner,
-    verifying_key: VerifyingKey<A>,
+        let mut map = serializer.serialize_map(Some(count))?;
+        if let Some(ref alg) = self.alg {
+            if alg.is_empty() {
+                return Err(serde::ser::Error::custom(Error::Empty(
+                    "/alg: must not be empty".into(),
+                )));
+            }
+            map.serialize_entry("alg", alg)?;
+        }
+        if let Some(ref prv) = self.prv {
+            if prv.is_empty() {
+                return Err(serde::ser::Error::custom(Error::Empty(
+                    "/prv: must not be empty".into(),
+                )));
+            }
+            let encoded = Zeroizing::new(b64::encode(prv));
+            map.serialize_entry("prv", encoded.as_str())?;
+        }
+        if let Some(now) = self.now {
+            map.serialize_entry("now", &now)?;
+        }
+        if let Some(ref tag) = self.tag {
+            map.serialize_entry("tag", tag)?;
+        }
+        if let Some(rvk) = self.rvk {
+            map.serialize_entry("rvk", &rvk)?;
+        }
+        if let Some(ref tmb) = self.tmb {
+            let ne = tmb.to_non_empty_b64().map_err(serde::ser::Error::custom)?;
+            map.serialize_entry("tmb", &ne.encode())?;
+        }
+        if let Some(ref typ) = self.typ {
+            map.serialize_entry("typ", typ)?;
+        }
+        if let Some(ref pub_key) = self.pub_key {
+            let ne = NonEmptyB64::new(pub_key.clone()).map_err(serde::ser::Error::custom)?;
+            map.serialize_entry("pub", &ne.encode())?;
+        }
+        map.end()
+    }
 }
 
-impl<A: Algorithm + KeyOps> SigningKey<A> {
-    /// Generate a new random signing key using the system RNG.
+impl<'de> Deserialize<'de> for Key {
+    /// Strictly deserializes a Coz 1.0 `Key` JSON object using
+    /// [`Registry::standard`].
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Key::from_json_bytes(raw.get().as_bytes(), &Registry::standard())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Key {
+    /// Create a new empty key.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Generate a new Coz 1.0 key for `alg` using a caller-provided [`DynCryptoRng`].
     ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use coz::{SigningKey, ES256};
-    /// let key = SigningKey::<ES256>::generate();
-    /// ```
+    /// Supports both asymmetric (`registry.sig(alg)`) and symmetric
+    /// (`registry.sym(alg)`) algorithms. Computes and sets `tmb`.
+    pub fn generate_with_rng(
+        alg: &str,
+        now: Option<Timestamp>,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Self> {
+        if let Some(sym) = registry.sym(alg) {
+            let prv = Zeroizing::new(sym.generate(rng)?);
+            let mut key = Self {
+                alg: Some(String::from(alg)),
+                prv: Some(prv),
+                now,
+                ..Self::default()
+            };
+            let _ = key.refresh_thumbprint(registry)?;
+            return Ok(key);
+        }
+        let Some(sig) = registry.sig(alg) else {
+            return Err(Error::UnknownAlg(format!(
+                "generate: unsupported alg `{alg}`"
+            )));
+        };
+        let (prv, pub_bytes) = sig.generate(rng)?;
+        let mut key = Self {
+            alg: Some(String::from(alg)),
+            prv: Some(Zeroizing::new(prv)),
+            now,
+            pub_key: Some(pub_bytes),
+            ..Self::default()
+        };
+        let _ = key.refresh_thumbprint(registry)?;
+        Ok(key)
+    }
+
+    /// Generate a new Coz 1.0 key for `alg` using the OS CSPRNG and current
+    /// UTC timestamp.
     #[cfg(feature = "std")]
-    pub fn generate() -> Self {
+    pub fn generate(alg: &str, registry: &Registry) -> Result<Self> {
         let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        Self::generate_with_rng(&mut rng)
+        let now = Timestamp::now()?;
+        Self::generate_with_rng(alg, Some(now), registry, &mut rng)
     }
 
-    /// Generate a new random signing key using a custom RNG.
+    /// Strictly parse a Coz 1.0 `Key` JSON object against `registry`.
     ///
-    /// This is useful for deterministic testing with seeded RNGs.
-    pub fn generate_with_rng<R: Rng + CryptoRng>(rng: &mut R) -> Self {
-        let inner = A::generate_signing_key(rng);
-        let vk_inner = A::verifying_key_from_signing(&inner);
-        let pub_bytes = A::public_key_bytes(&vk_inner);
-        let thumbprint = compute_thumbprint::<A>(&pub_bytes);
+    /// - Non-object (`null`, `[]`, `5`, `"x"`, `true`) -> [`ErrorCode::NotObject`](crate::ErrorCode::NotObject)
+    /// - Invalid JSON/UTF-8, lone surrogate, or trailing data -> [`ErrorCode::Json`](crate::ErrorCode::Json)
+    /// - Duplicate member name at any depth -> [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate)
+    /// - Strict `docs/field_validation.md` checks on all standard fields
+    /// - When `key.alg` is present, runs [`Key::consistent`] atomically (sets
+    ///   `tmb` and derives `pub` from `prv` when applicable)
+    /// - When `key.alg` is absent, performs type/format checks only
+    pub fn from_json_bytes(input: &[u8], registry: &Registry) -> Result<Self> {
+        let members = raw::members(input)?;
+        let mut key = Self::default();
 
+        for mut m in members {
+            match m.name.as_str() {
+                "alg" => {
+                    let s =
+                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/alg", e))?;
+                    if s.is_empty() {
+                        return Err(Error::Empty("/alg: must not be empty".into()));
+                    }
+                    key.alg = Some(s);
+                },
+                "prv" => {
+                    let decoded = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/prv", e));
+                    m.value.zeroize();
+                    let ne = decoded?;
+                    key.prv = Some(Zeroizing::new(ne.into_bytes()));
+                },
+                "now" => {
+                    let ts = Timestamp::parse_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/now", e))?;
+                    key.now = Some(ts);
+                },
+                "tag" => {
+                    let s =
+                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/tag", e))?;
+                    key.tag = Some(s);
+                },
+                "rvk" => {
+                    let ts = Timestamp::parse_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/rvk", e))?;
+                    key.rvk = Some(ts);
+                },
+                "tmb" => {
+                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/tmb", e))?;
+                    key.tmb = Some(Thumbprint::from_bytes(ne.into_bytes()));
+                },
+                "typ" => {
+                    let s =
+                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/typ", e))?;
+                    key.typ = Some(s);
+                },
+                "pub" => {
+                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/pub", e))?;
+                    key.pub_key = Some(ne.into_bytes());
+                },
+                _ => {},
+            }
+        }
+
+        if key.alg.is_some() {
+            key.consistent(registry)?;
+        }
+        Ok(key)
+    }
+
+    /// Convenience wrapper parsing a JSON string against [`Registry::standard`].
+    pub fn from_json(input: &str) -> Result<Self> {
+        Self::from_json_bytes(input.as_bytes(), &Registry::standard())
+    }
+
+    /// Atomically replace `self` with a key parsed from `input` against
+    /// `registry`. On any error, `self` is left completely unchanged.
+    pub fn unmarshal_into(&mut self, input: &[u8], registry: &Registry) -> Result<()> {
+        let parsed = Self::from_json_bytes(input, registry)?;
+        *self = parsed;
+        Ok(())
+    }
+
+    /// Serialize this key to compact Coz 1.0 JSON bytes in canonical Go `Key`
+    /// struct order (`alg`, `prv`, `now`, `tag`, `rvk`, `tmb`, `typ`, `pub`),
+    /// without HTML-escaping `<`, `>`, or `&`.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.push(b'{');
+        let mut first = true;
+
+        let mut write_key = |out: &mut Vec<u8>, name: &str| {
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            raw::encode_json_string(name, out);
+            out.push(b':');
+        };
+
+        if let Some(ref alg) = self.alg {
+            if alg.is_empty() {
+                return Err(Error::Empty("/alg: must not be empty".into()));
+            }
+            write_key(&mut out, "alg");
+            raw::encode_json_string(alg, &mut out);
+        }
+        if let Some(ref prv) = self.prv {
+            if prv.is_empty() {
+                return Err(Error::Empty("/prv: must not be empty".into()));
+            }
+            let encoded = Zeroizing::new(b64::encode(prv));
+            write_key(&mut out, "prv");
+            raw::encode_json_string(encoded.as_str(), &mut out);
+        }
+        if let Some(now) = self.now {
+            write_key(&mut out, "now");
+            out.extend_from_slice(format!("{now}").as_bytes());
+        }
+        if let Some(ref tag) = self.tag {
+            write_key(&mut out, "tag");
+            raw::encode_json_string(tag, &mut out);
+        }
+        if let Some(rvk) = self.rvk {
+            write_key(&mut out, "rvk");
+            out.extend_from_slice(format!("{rvk}").as_bytes());
+        }
+        if let Some(ref tmb) = self.tmb {
+            let ne = tmb.to_non_empty_b64()?;
+            write_key(&mut out, "tmb");
+            raw::encode_json_string(&ne.encode(), &mut out);
+        }
+        if let Some(ref typ) = self.typ {
+            write_key(&mut out, "typ");
+            raw::encode_json_string(typ, &mut out);
+        }
+        if let Some(ref pub_key) = self.pub_key {
+            let ne = NonEmptyB64::new(pub_key.clone())?;
+            write_key(&mut out, "pub");
+            raw::encode_json_string(&ne.encode(), &mut out);
+        }
+
+        out.push(b'}');
+        Ok(out)
+    }
+
+    /// Return `true` if this key is marked as revoked (`rvk` in `1..=2^53 - 1`).
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.rvk.is_some_and(Timestamp::is_revoke)
+    }
+
+    /// Return a public-only copy of this key (`alg`, `pub` for asymmetric keys,
+    /// `tmb` — never `prv` or `rvk`).
+    #[must_use]
+    pub fn public_only(&self, registry: &Registry) -> Self {
+        let is_sym = self
+            .alg
+            .as_deref()
+            .is_some_and(|a| registry.is_symmetric(a));
         Self {
-            inner,
-            verifying_key: VerifyingKey {
-                inner: vk_inner,
-                pub_bytes,
-                thumbprint,
-                _marker: PhantomData,
+            alg: self.alg.clone(),
+            pub_key: if is_sym { None } else { self.pub_key.clone() },
+            tmb: self.tmb.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Compute the canonical [`Thumbprint`] for this key without mutating `self`.
+    ///
+    /// Validates `alg`, key length, and cryptographic public-key rules
+    /// (`check_public` for asymmetric keys, HMAC prerequisites for symmetric keys).
+    pub fn thumbprint(&self, registry: &Registry) -> Result<Thumbprint> {
+        let Some(alg_name) = self.alg.as_deref().filter(|a| !a.is_empty()) else {
+            return Err(Error::UnknownAlg("Thumbprint: alg must be set".into()));
+        };
+        if let Some(sym) = registry.sym(alg_name) {
+            let prv = self.prv.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            return symmetric_thumbprint_bytes(
+                sym,
+                alg_name,
+                prv,
+                self.pub_key.as_deref(),
+                "Thumbprint",
+            );
+        }
+        let Some(sig) = registry.sig(alg_name) else {
+            return Err(Error::UnknownAlg(format!(
+                "Thumbprint: unsupported alg `{alg_name}`"
+            )));
+        };
+        let pub_bytes = self.pub_key.as_deref().unwrap_or(&[]);
+        let params = sig.params();
+        if pub_bytes.len() != params.pub_size {
+            return Err(Error::InvalidKey(format!(
+                "Thumbprint: incorrect pub length for alg `{alg_name}`; expected {}, given {}",
+                params.pub_size,
+                pub_bytes.len()
+            )));
+        }
+        sig.check_public(pub_bytes)
+            .map_err(|e| Error::InvalidKey(format!("Thumbprint: {e}")))?;
+        let hash = resolve_hash_alg(registry, alg_name)?;
+        let digest = asymmetric_thumbprint_bytes(hash, alg_name, pub_bytes)?;
+        Ok(Thumbprint::from_bytes(digest))
+    }
+
+    /// Recompute `self.tmb` from `self.pub_key` (or `self.prv` for symmetric keys).
+    ///
+    /// On error, clears `self.tmb = None` so an unverified thumbprint is never
+    /// retained (matching Go `Key.Thumbprint()`).
+    pub fn refresh_thumbprint(&mut self, registry: &Registry) -> Result<Thumbprint> {
+        match self.thumbprint(registry) {
+            Ok(tmb) => {
+                self.tmb = Some(tmb.clone());
+                Ok(tmb)
+            },
+            Err(err) => {
+                self.tmb = None;
+                Err(err)
             },
         }
     }
 
-    /// Get the corresponding verifying key.
-    pub fn verifying_key(&self) -> &VerifyingKey<A> {
-        &self.verifying_key
-    }
-
-    /// Get the key thumbprint.
-    pub fn thumbprint(&self) -> &Thumbprint {
-        &self.verifying_key.thumbprint
-    }
-
-    /// Sign a digest and return the signature bytes.
-    pub fn sign(&self, digest: &[u8]) -> Vec<u8> {
-        A::sign(&self.inner, digest)
-    }
-
-    /// Get the algorithm name.
-    pub fn algorithm(&self) -> &'static str {
-        A::NAME
-    }
-
-    /// Get the private key bytes.
+    /// Cryptographically validate a private key by signing a fixed test message
+    /// and verifying the signature, using a caller-provided [`DynCryptoRng`].
     ///
-    /// For ECDSA keys this is the scalar value. For Ed25519 this is the seed.
-    pub fn private_key_bytes(&self) -> Vec<u8> {
-        A::private_key_bytes(&self.inner)
+    /// Always returns `false` for public-only keys.
+    #[must_use]
+    pub fn valid_with_rng(&self, registry: &Registry, rng: &mut dyn DynCryptoRng) -> bool {
+        let Some(alg_name) = self.alg.as_deref().filter(|a| !a.is_empty()) else {
+            return false;
+        };
+        let Ok(hash) = resolve_hash_alg(registry, alg_name) else {
+            return false;
+        };
+        let digest = hash.hash(VALID_TEST_MSG);
+        let Ok(sig) = self.sign_with_rng(&digest, registry, rng) else {
+            return false;
+        };
+        self.verify(&digest, &sig, registry)
+    }
+
+    /// Cryptographically validate a private key by signing a fixed test message
+    /// and verifying the signature.
+    ///
+    /// Always returns `false` for public-only keys.
+    #[must_use]
+    pub fn valid(&self, registry: &Registry) -> bool {
+        #[cfg(feature = "std")]
+        {
+            let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+            self.valid_with_rng(registry, &mut rng)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let mut rng = NoStdSelfTestRng::new();
+            self.valid_with_rng(registry, &mut rng)
+        }
+    }
+
+    /// Verify internal consistency of all present key fields against `registry`
+    /// and populate `pub_key` (from `prv`) and `tmb` (from `pub_key` or symmetric
+    /// `prv`) atomically.
+    ///
+    /// Matches `Cyphrme/Coz/key.go:Consistent` precedence exactly:
+    /// 1. `alg` missing -> `ErrorCode::Key`; unknown `alg` -> `ErrorCode::UnknownAlg`
+    ///    (checked before any size or presence check)
+    /// 2. Symmetric algorithms delegate to symmetric consistency (`pub` forbidden,
+    ///    HMAC thumbprint verified/set)
+    /// 3. Asymmetric algorithms require at least one of `[pub, tmb, prv]`:
+    ///    `prv` -> derive & check `pub` + `valid` (`ErrorCode::KeyInconsistent`),
+    ///    `pub` -> check length & `check_public` (`ErrorCode::Key`) + verify/set
+    ///    `tmb` (`ErrorCode::TmbMismatch`),
+    ///    `tmb`-only -> check length against partner hash size (`ErrorCode::Key`)
+    /// 4. Atomic: on any error, `self` is left completely unchanged.
+    pub fn consistent(&mut self, registry: &Registry) -> Result<()> {
+        #[cfg(feature = "std")]
+        {
+            let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+            self.consistent_with_rng(registry, &mut rng)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let mut rng = NoStdSelfTestRng::new();
+            self.consistent_with_rng(registry, &mut rng)
+        }
+    }
+
+    /// Same as [`Key::consistent`], using an explicit [`DynCryptoRng`] for the
+    /// private-key self-check.
+    pub fn consistent_with_rng(
+        &mut self,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<()> {
+        let Some(alg_name) = self.alg.clone().filter(|a| !a.is_empty()) else {
+            return Err(Error::InvalidKey("Consistent: alg must be set".into()));
+        };
+
+        // Check `alg` in registry BEFORE any size/presence checks.
+        if let Some(sym) = registry.sym(&alg_name) {
+            return self.sym_consistent(sym, &alg_name);
+        }
+        let Some(sig) = registry.sig(&alg_name) else {
+            return Err(Error::UnknownAlg(format!(
+                "Consistent: unsupported alg `{alg_name}`"
+            )));
+        };
+
+        let has_prv = self.prv.as_deref().is_some_and(|p| !p.is_empty());
+        let has_pub = self.pub_key.as_deref().is_some_and(|p| !p.is_empty());
+        let has_tmb = self.tmb.as_ref().is_some_and(|t| !t.as_bytes().is_empty());
+
+        if !has_tmb && !has_pub && !has_prv {
+            return Err(Error::InvalidKey(
+                "Consistent: at least one of [pub, tmb, prv] must be set".into(),
+            ));
+        }
+
+        // Work on locals so `self` is never mutated on error.
+        let mut pub_local = self.pub_key.clone().filter(|p| !p.is_empty());
+        let mut tmb_local = self.tmb.clone().filter(|t| !t.as_bytes().is_empty());
+        let params = sig.params();
+
+        // 1. If `prv` is set: derive `pub`, compare with given `pub`, and run `valid`.
+        if let Some(prv) = self.prv.as_deref().filter(|p| !p.is_empty()) {
+            let derived = calc_pub(sig, prv)
+                .ok_or_else(|| Error::KeyInconsistent("Consistent: invalid prv".into()))?;
+            if let Some(ref given_pub) = pub_local {
+                if *given_pub != derived {
+                    return Err(Error::KeyInconsistent(format!(
+                        "Consistent: incorrect pub for prv; expected {}, given {}",
+                        b64::encode(&derived),
+                        b64::encode(given_pub)
+                    )));
+                }
+            }
+            pub_local = Some(derived.clone());
+
+            let mut copy = self.clone();
+            copy.pub_key = Some(derived);
+            if !copy.valid_with_rng(registry, rng) {
+                return Err(Error::KeyInconsistent("Consistent: key is invalid".into()));
+            }
+        }
+
+        // 2. If `pub` is set: check length & curve/point validity, derive & check `tmb`.
+        if let Some(ref pub_bytes) = pub_local {
+            if pub_bytes.len() != params.pub_size {
+                return Err(Error::InvalidKey(format!(
+                    "Consistent: incorrect pub length for alg `{alg_name}`; expected {}, given {}",
+                    params.pub_size,
+                    pub_bytes.len()
+                )));
+            }
+            sig.check_public(pub_bytes)
+                .map_err(|e| Error::InvalidKey(format!("Consistent: {e}")))?;
+
+            let hash = resolve_hash_alg(registry, &alg_name)?;
+            let calc_tmb =
+                Thumbprint::from_bytes(asymmetric_thumbprint_bytes(hash, &alg_name, pub_bytes)?);
+            if let Some(ref given_tmb) = tmb_local {
+                if *given_tmb != calc_tmb {
+                    return Err(Error::ThumbprintMismatch {
+                        expected: calc_tmb.to_b64(),
+                        actual: given_tmb.to_b64(),
+                    });
+                }
+            }
+            tmb_local = Some(calc_tmb);
+        }
+
+        // 3. `tmb`-only (or final sanity check): length must match partner hash size.
+        let tmb_len = tmb_local.as_ref().map_or(0, |t| t.as_bytes().len());
+        if tmb_len != params.hash_size {
+            return Err(Error::InvalidKey(format!(
+                "Consistent: incorrect tmb length for alg `{alg_name}`; expected {}, given {tmb_len}",
+                params.hash_size
+            )));
+        }
+
+        // Commit atomically.
+        self.pub_key = pub_local;
+        self.tmb = tmb_local;
+        Ok(())
+    }
+
+    fn sym_consistent(&mut self, sym: &dyn DynSymAlg, alg_name: &str) -> Result<()> {
+        if self.pub_key.as_deref().is_some_and(|p| !p.is_empty()) {
+            return Err(Error::InvalidKey(
+                "Consistent: symmetric key must not have pub".into(),
+            ));
+        }
+        let prv = self.prv.as_deref().filter(|p| !p.is_empty());
+        let given_tmb = self.tmb.as_ref().filter(|t| !t.as_bytes().is_empty());
+        if prv.is_none() && given_tmb.is_none() {
+            return Err(Error::InvalidKey(
+                "Consistent: at least one of [tmb, prv] must be set".into(),
+            ));
+        }
+        if let Some(prv_bytes) = prv {
+            let calc_tmb =
+                symmetric_thumbprint_bytes(sym, alg_name, prv_bytes, None, "Consistent")?;
+            if let Some(given) = given_tmb {
+                if *given != calc_tmb {
+                    return Err(Error::ThumbprintMismatch {
+                        expected: calc_tmb.to_b64(),
+                        actual: given.to_b64(),
+                    });
+                }
+            }
+            self.tmb = Some(calc_tmb);
+            return Ok(());
+        }
+        let expected_len = sym.params().hash_size;
+        let actual_len = given_tmb.map_or(0, |t| t.as_bytes().len());
+        if actual_len != expected_len {
+            return Err(Error::InvalidKey(format!(
+                "Consistent: incorrect tmb length for alg `{alg_name}`; expected {expected_len}, given {actual_len}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Raw low-level sign of `digest` (`cad`) using `rng` and `registry`.
+    ///
+    /// Does not check revocation or payload fields; use [`Key::sign_pay`],
+    /// [`Key::sign_pay_raw`], [`Key::sign_pay_json`], or [`Key::sign_coz`]
+    /// for full Coz signing.
+    pub fn sign_with_rng(
+        &self,
+        digest: &[u8],
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Vec<u8>> {
+        let Some(alg_name) = self.alg.as_deref().filter(|a| !a.is_empty()) else {
+            return Err(Error::UnknownAlg("Sign: alg must be set".into()));
+        };
+        if let Some(sym) = registry.sym(alg_name) {
+            if self.pub_key.as_deref().is_some_and(|p| !p.is_empty()) {
+                return Err(Error::InvalidKey(
+                    "Sign: symmetric key must not have pub".into(),
+                ));
+            }
+            let prv = self.prv.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            let params = sym.params();
+            if prv.len() != params.prv_size {
+                return Err(Error::InvalidKey(format!(
+                    "Sign: incorrect prv length for alg `{alg_name}`; expected {}, given {}",
+                    params.prv_size,
+                    prv.len()
+                )));
+            }
+            return sym.sign(prv, digest);
+        }
+        let Some(sig) = registry.sig(alg_name) else {
+            return Err(Error::UnknownAlg(format!(
+                "Sign: unsupported alg `{alg_name}`"
+            )));
+        };
+        let prv = self.prv.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+        let params = sig.params();
+        if prv.len() != params.prv_size {
+            return Err(Error::InvalidKey(format!(
+                "Sign: incorrect prv length for alg `{alg_name}`; expected {}, given {}",
+                params.prv_size,
+                prv.len()
+            )));
+        }
+        if let Some(pub_bytes) = self.pub_key.as_deref() {
+            if pub_bytes.len() == params.pub_size {
+                return sig.sign_with_pub_and_rng(prv, pub_bytes, digest, rng);
+            }
+        }
+        sig.sign_with_rng(prv, digest, rng)
+    }
+
+    /// Raw low-level sign of `digest` (`cad`) using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn sign(&self, digest: &[u8], registry: &Registry) -> Result<Vec<u8>> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        self.sign_with_rng(digest, registry, &mut rng)
+    }
+
+    /// Raw low-level verification of `sig` over `digest` (`cad`).
+    ///
+    /// Does not check Coz envelope fields; use [`Key::verify_coz`] for full Coz
+    /// 1.0 verification.
+    #[must_use]
+    pub fn verify(&self, digest: &[u8], sig: &[u8], registry: &Registry) -> bool {
+        let Some(alg_name) = self.alg.as_deref().filter(|a| !a.is_empty()) else {
+            return false;
+        };
+        if let Some(sym) = registry.sym(alg_name) {
+            if self.pub_key.as_deref().is_some_and(|p| !p.is_empty()) {
+                return false;
+            }
+            let Some(prv) = self.prv.as_deref() else {
+                return false;
+            };
+            return sym.verify(prv, digest, sig);
+        }
+        let Some(sig_alg) = registry.sig(alg_name) else {
+            return false;
+        };
+        let Some(pub_bytes) = self.pub_key.as_deref() else {
+            return false;
+        };
+        sig_alg.verify(pub_bytes, digest, sig)
+    }
+
+    /// Cryptographically verify a Coz 1.0 message using [`DEFAULT_MAX_RVK_SIZE`].
+    ///
+    /// Follows `Cyphrme/Coz/key.go:VerifyCoz` 10-step precedence:
+    /// - Returns `Ok(true)` if the message and signature are valid.
+    /// - Returns `Ok(false)` if the signature is missing, wrong length,
+    ///   tampered, high-S, Coz 0.8 prehash, or fails cryptographic verification.
+    /// - Returns `Err(e)` with exact [`ErrorCode`](crate::ErrorCode) for all
+    ///   structural, field-validation, key, mismatch, and revoke-size errors.
+    pub fn verify_coz(&self, coz: &Coz, registry: &Registry) -> Result<bool> {
+        self.verify_coz_with_max_rvk(coz, registry, DEFAULT_MAX_RVK_SIZE)
+    }
+
+    /// Same as [`Key::verify_coz`] with an explicit `max_rvk_size` byte limit
+    /// (`0` disables the limit).
+    pub fn verify_coz_with_max_rvk(
+        &self,
+        coz: &Coz,
+        registry: &Registry,
+        max_rvk_size: usize,
+    ) -> Result<bool> {
+        // 1. Require `pay`.
+        let Some(pay_bytes) = coz.pay.as_deref() else {
+            return Err(Error::MissingPay);
+        };
+        // 2. Strictly parse standard `pay` fields (enforcing field validation,
+        //    duplicates, UTF-8, timestamps, and `MaxRvkSize`).
+        let parsed = Pay::parse_internal(pay_bytes, max_rvk_size, false)?;
+
+        // 3. Check `pay.alg` against `self.alg` when `pay.alg` is set.
+        if let Some(ref pay_alg) = parsed.alg {
+            if self.alg.as_deref() != Some(pay_alg.as_str()) {
+                return Err(Error::AlgorithmMismatch {
+                    key_alg: self.alg.clone().unwrap_or_default(),
+                    pay_alg: pay_alg.clone(),
+                });
+            }
+        }
+
+        // 4. Compute canonical `tmb` from `self.pub_key` (or `self.prv` for symmetric keys).
+        let tmb = self.thumbprint(registry)?;
+
+        // 5. Reject hand-built keys claiming another key's `tmb`.
+        if let Some(ref key_tmb) = self.tmb {
+            if !key_tmb.as_bytes().is_empty() && *key_tmb != tmb {
+                return Err(Error::ThumbprintMismatch {
+                    expected: tmb.to_b64(),
+                    actual: key_tmb.to_b64(),
+                });
+            }
+        }
+
+        // 6. Check `pay.tmb` against computed `tmb` when `pay.tmb` is set.
+        if let Some(ref pay_tmb) = parsed.tmb {
+            if *pay_tmb != tmb {
+                return Err(Error::ThumbprintMismatch {
+                    expected: tmb.to_b64(),
+                    actual: pay_tmb.to_b64(),
+                });
+            }
+        }
+
+        // 7. Compact `pay` and compute `cad` using `self.alg`'s partner hash.
+        let compacted = raw::compact_object(pay_bytes)?;
+        let alg_name = self
+            .alg
+            .as_deref()
+            .ok_or_else(|| Error::UnknownAlg("VerifyCoz: alg must be set".into()))?;
+        let hash = resolve_hash_alg(registry, alg_name)?;
+        let cad = hash.hash(&compacted);
+        if cad.is_empty() {
+            return Err(Error::UnknownAlg(format!(
+                "hash `{}` produced an empty digest",
+                hash.params().name
+            )));
+        }
+
+        // 8. Check `coz.cad` if given.
+        if let Some(ref given_cad) = coz.cad {
+            if given_cad.as_bytes() != cad.as_slice() {
+                return Err(Error::CadMismatch);
+            }
+        }
+
+        // 9. Check `coz.czd` if given.
+        if let Some(ref given_czd) = coz.czd {
+            let sig_bytes = coz.sig.as_ref().map_or(&[][..], NonEmptyB64::as_bytes);
+            let expected_czd = gen_czd_with_hash(hash, &cad, sig_bytes)?;
+            if given_czd.as_bytes() != expected_czd.as_bytes() {
+                return Err(Error::CzdMismatch);
+            }
+        }
+
+        // 10. Cryptographically verify `sig` over `cad`. Missing/short/bad sig -> Ok(false).
+        let Some(sig) = coz.sig.as_ref() else {
+            return Ok(false);
+        };
+        Ok(self.verify(&cad, sig.as_bytes(), registry))
+    }
+
+    fn sign_pay_internal(
+        &self,
+        pay: &Pay,
+        raw_pay: Option<&[u8]>,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Coz> {
+        // Revoked keys refuse signing (`ErrorCode::Revoked`).
+        if self.is_revoked() {
+            return Err(Error::Revoked);
+        }
+        // Contextual `pay.alg`: if present, must match `self.alg`.
+        if let Some(ref pay_alg) = pay.alg {
+            if self.alg.as_deref() != Some(pay_alg.as_str()) {
+                return Err(Error::AlgorithmMismatch {
+                    key_alg: self.alg.clone().unwrap_or_default(),
+                    pay_alg: pay_alg.clone(),
+                });
+            }
+        }
+        // Contextual `pay.tmb`: if present, verify against `self.tmb` or derive
+        // from `self.pub_key` / symmetric `self.prv` when `self.tmb` is unset (Go PR #191).
+        if let Some(ref pay_tmb) = pay.tmb {
+            let tmb = match self.tmb.as_ref().filter(|t| !t.as_bytes().is_empty()) {
+                Some(t) => t.clone(),
+                None => self.thumbprint(registry)?,
+            };
+            if tmb != *pay_tmb {
+                return Err(Error::ThumbprintMismatch {
+                    expected: tmb.to_b64(),
+                    actual: pay_tmb.to_b64(),
+                });
+            }
+        }
+
+        let compacted = match raw_pay {
+            Some(b) => raw::compact_object(b)?,
+            None => pay.to_json_bytes()?,
+        };
+
+        let alg_name = self
+            .alg
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| Error::UnknownAlg("SignPay: alg must be set".into()))?;
+        let hash = resolve_hash_alg(registry, alg_name)?;
+        let cad = hash.hash(&compacted);
+        let sig = self.sign_with_rng(&cad, registry, rng)?;
+        let sig_b64 = NonEmptyB64::new(sig)?;
+
+        Ok(Coz {
+            pay: Some(compacted),
+            sig: Some(sig_b64),
+            ..Coz::default()
+        })
+    }
+
+    /// Sign `pay` without modifying `pay.now`, using a caller-provided [`DynCryptoRng`].
+    pub fn sign_pay_raw_with_rng(
+        &self,
+        pay: &Pay,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Coz> {
+        self.sign_pay_internal(pay, None, registry, rng)
+    }
+
+    /// Sign `pay` without modifying `pay.now`, using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn sign_pay_raw(&self, pay: &Pay, registry: &Registry) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        self.sign_pay_raw_with_rng(pay, registry, &mut rng)
+    }
+
+    /// Sign `pay`, updating `pay.now` to `now` when `pay.now` is present and
+    /// non-zero, using a caller-provided [`DynCryptoRng`].
+    pub fn sign_pay_with_rng(
+        &self,
+        pay: &mut Pay,
+        now: Timestamp,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Coz> {
+        if self.is_revoked() {
+            return Err(Error::Revoked);
+        }
+        let mut updated = pay.clone();
+        if let Some(n) = updated.now {
+            let ts = Timestamp::new(n)?;
+            if ts.as_u64() != 0 {
+                updated.now = Some(now.as_i64());
+            }
+        }
+        let coz = self.sign_pay_internal(&updated, None, registry, rng)?;
+        pay.now = updated.now;
+        Ok(coz)
+    }
+
+    /// Sign `pay`, updating `pay.now` to the current Unix timestamp when
+    /// `pay.now` is present and non-zero, using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn sign_pay(&self, pay: &mut Pay, registry: &Registry) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let now = Timestamp::now()?;
+        self.sign_pay_with_rng(pay, now, registry, &mut rng)
+    }
+
+    /// Sign raw `pay_json`, updating `pay.now` to `now` when present and non-zero,
+    /// using a caller-provided [`DynCryptoRng`].
+    pub fn sign_pay_json_with_rng(
+        &self,
+        pay_json: &[u8],
+        now: Timestamp,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Coz> {
+        let mut parsed = Pay::from_json_bytes(pay_json)?;
+        if parsed.now.is_some_and(|n| n != 0) {
+            parsed.now = Some(now.as_i64());
+            return self.sign_pay_internal(&parsed, None, registry, rng);
+        }
+        self.sign_pay_internal(&parsed, Some(pay_json), registry, rng)
+    }
+
+    /// Sign raw `pay_json`, updating `pay.now` to the current Unix timestamp when
+    /// present and non-zero, using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn sign_pay_json(&self, pay_json: &[u8], registry: &Registry) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let now = Timestamp::now()?;
+        self.sign_pay_json_with_rng(pay_json, now, registry, &mut rng)
+    }
+
+    /// Sign `coz.pay` in place (updating `coz.pay` if `now` was non-zero and
+    /// setting `coz.sig`), using a caller-provided [`DynCryptoRng`].
+    pub fn sign_coz_with_rng(
+        &self,
+        coz: &mut Coz,
+        now: Timestamp,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<()> {
+        let Some(pay_bytes) = coz.pay.as_deref() else {
+            return Err(Error::MissingPay);
+        };
+        let signed = self.sign_pay_json_with_rng(pay_bytes, now, registry, rng)?;
+        coz.pay = signed.pay;
+        coz.sig = signed.sig;
+        Ok(())
+    }
+
+    /// Sign `coz.pay` in place (updating `coz.pay` if `now` was non-zero and
+    /// setting `coz.sig`), using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn sign_coz(&self, coz: &mut Coz, registry: &Registry) -> Result<()> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let now = Timestamp::now()?;
+        self.sign_coz_with_rng(coz, now, registry, &mut rng)
+    }
+
+    /// Self-revoke this key at timestamp `now` (`>= 1`), returning a signed
+    /// revoke [`Coz`] and setting `self.rvk = Some(now)` atomically on success.
+    ///
+    /// - Embeds `"pub"` in `pay` iff the key is asymmetric and
+    ///   `pub_key.len() <= REVOKE_PUB_MAX` (`132` bytes).
+    /// - Signs with a non-revoked copy so re-revoking an already revoked key
+    ///   succeeds and updates `self.rvk`.
+    /// - Leaves `self.rvk` untouched on any error.
+    pub fn revoke_with_rng(
+        &mut self,
+        now: Timestamp,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Coz> {
+        if !now.is_revoke() {
+            return Err(Error::InvalidTimestamp(
+                "revoke timestamp must be >= 1".into(),
+            ));
+        }
+        self.consistent_with_rng(registry, rng)?;
+
+        let mut pay = Pay::new();
+        pay.alg = self.alg.clone();
+        pay.now = Some(now.as_i64());
+        pay.rvk = Some(now.as_i64());
+        pay.tmb = self.tmb.clone();
+
+        let is_sym = self
+            .alg
+            .as_deref()
+            .is_some_and(|a| registry.is_symmetric(a));
+        if !is_sym {
+            if let Some(ref pub_bytes) = self.pub_key {
+                if pub_bytes.len() <= REVOKE_PUB_MAX {
+                    let mut encoded = Vec::with_capacity(b64::encoded_len(pub_bytes.len()) + 2);
+                    raw::encode_json_string(&b64::encode(pub_bytes), &mut encoded);
+                    pay.set_custom_raw("pub", encoded)?;
+                }
+            }
+        }
+
+        // Sign with a copy whose `rvk` is cleared so re-revoking works and
+        // `self` is never mutated if signing fails (e.g. missing `prv`).
+        let mut copy = self.clone();
+        copy.rvk = None;
+        let coz = copy.sign_pay_raw_with_rng(&pay, registry, rng)?;
+        self.rvk = Some(now);
+        Ok(coz)
+    }
+
+    /// Self-revoke this key at the current UTC timestamp using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn revoke(&mut self, registry: &Registry) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let now = Timestamp::now()?;
+        self.revoke_with_rng(now, registry, &mut rng)
+    }
+
+    /// Same as [`Key::revoke_with_rng`], also attaching a public-only [`Key`]
+    /// (`alg`, `pub` for asymmetric keys, `tmb` — never `prv` or `rvk`) in
+    /// `coz.key`.
+    pub fn revoke_with_key_and_rng(
+        &mut self,
+        now: Timestamp,
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Coz> {
+        let mut coz = self.revoke_with_rng(now, registry, rng)?;
+        coz.key = Some(self.public_only(registry));
+        Ok(coz)
+    }
+
+    /// Same as [`Key::revoke`], also attaching a public-only [`Key`] in `coz.key`.
+    #[cfg(feature = "std")]
+    pub fn revoke_with_key(&mut self, registry: &Registry) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let now = Timestamp::now()?;
+        self.revoke_with_key_and_rng(now, registry, &mut rng)
     }
 }
 
+fn calc_pub(sig: &dyn DynSigAlg, prv: &[u8]) -> Option<Vec<u8>> {
+    if prv.len() != sig.params().prv_size {
+        return None;
+    }
+    let pub_bytes = sig.derive_public(prv).ok()?;
+    if pub_bytes.is_empty() {
+        return None;
+    }
+    Some(pub_bytes)
+}
+
 // ============================================================================
-// VerifyingKey
+// Strongly Typed VerifyingKey<A> & SigningKey<A>
 // ============================================================================
 
-/// A verifying key that can verify signatures.
-///
-/// This is the public-only version of a key, extracted from a [`SigningKey`].
-pub struct VerifyingKey<A: Algorithm>
-where
-    A: KeyOps,
-{
-    inner: A::VerifyingKeyInner,
+/// Strongly typed Coz 1.0 verifying (public) key for algorithm `A`.
+pub struct VerifyingKey<A: SigningAlgorithm> {
     pub_bytes: Vec<u8>,
     thumbprint: Thumbprint,
-    _marker: PhantomData<A>,
+    _marker: PhantomData<fn() -> A>,
 }
 
-impl<A: Algorithm + KeyOps> VerifyingKey<A> {
-    /// Get the thumbprint.
-    pub fn thumbprint(&self) -> &Thumbprint {
-        &self.thumbprint
-    }
-
-    /// Get the public key bytes.
-    pub fn public_key_bytes(&self) -> &[u8] {
-        &self.pub_bytes
-    }
-
-    /// Verify a signature against a digest.
-    pub fn verify(&self, digest: &[u8], signature: &[u8]) -> bool {
-        A::verify(&self.inner, digest, signature)
-    }
-
-    /// Get the algorithm name.
-    pub fn algorithm(&self) -> &'static str {
-        A::NAME
-    }
-}
-
-impl<A: Algorithm + KeyOps> Clone for VerifyingKey<A>
-where
-    A::VerifyingKeyInner: Clone,
-{
+impl<A: SigningAlgorithm> Clone for VerifyingKey<A> {
     fn clone(&self) -> Self {
         Self {
-            inner: self.inner.clone(),
             pub_bytes: self.pub_bytes.clone(),
             thumbprint: self.thumbprint.clone(),
             _marker: PhantomData,
@@ -463,380 +1295,470 @@ where
     }
 }
 
-// ============================================================================
-// Thumbprint computation
-// ============================================================================
-
-/// Compute the thumbprint for a key.
-///
-/// The thumbprint is the hash of the canonical `{"alg":"...","pub":"..."}` JSON.
-/// The hash algorithm is determined by the key's algorithm (e.g., ES256 → SHA-256,
-/// ES384 → SHA-384, ES512 → SHA-512, Ed25519 → SHA-512).
-fn compute_thumbprint<A: Algorithm>(pub_bytes: &[u8]) -> Thumbprint {
-    use base64ct::{Base64UrlUnpadded, Encoding};
-    use digest::Digest;
-
-    let pub_b64 = Base64UrlUnpadded::encode_string(pub_bytes);
-    let canonical = format!(r#"{{"alg":"{}","pub":"{}"}}"#, A::NAME, pub_b64);
-    let hash = <A::Hasher>::digest(canonical.as_bytes());
-
-    Thumbprint::from_bytes(hash.to_vec())
-}
-
-/// Compute a thumbprint from an algorithm name and public key bytes.
-///
-/// This is useful when you have parsed key JSON and need to compute
-/// or verify the thumbprint. Returns `None` for unknown algorithms and for
-/// public key bytes that are not a key of the algorithm (wrong length, or not a
-/// point on the curve), so no key that `verify_json` would refuse gets a
-/// thumbprint. Per Coz issue #16, low-order and non-canonical Ed25519 points
-/// are keys.
-///
-/// # Example
-///
-/// ```ignore
-/// let tmb = compute_thumbprint_for_alg("ES256", &pub_bytes);
-/// ```
-pub fn compute_thumbprint_for_alg(alg: &str, pub_bytes: &[u8]) -> Option<Thumbprint> {
-    match alg {
-        #[cfg(feature = "ecdsa")]
-        "ES256" => thumbprint_of_valid::<crate::alg::ES256>(pub_bytes),
-        #[cfg(feature = "ecdsa")]
-        "ES384" => thumbprint_of_valid::<crate::alg::ES384>(pub_bytes),
-        #[cfg(feature = "ecdsa")]
-        "ES512" => thumbprint_of_valid::<crate::alg::ES512>(pub_bytes),
-        #[cfg(feature = "ed25519")]
-        "Ed25519" => thumbprint_of_valid::<crate::alg::Ed25519>(pub_bytes),
-        _ => {
-            let _ = pub_bytes;
-            None
-        },
+impl<A: SigningAlgorithm> fmt::Debug for VerifyingKey<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifyingKey")
+            .field("alg", &A::PARAMS.name)
+            .field("tmb", &self.thumbprint)
+            .field("pub", &b64::encode(&self.pub_bytes))
+            .finish()
     }
 }
 
-#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
-fn thumbprint_of_valid<A>(pub_bytes: &[u8]) -> Option<Thumbprint>
-where
-    A: Algorithm + KeyOps,
-{
-    verifying_key_from_bytes::<A>(pub_bytes).map(|vk| vk.thumbprint().clone())
+impl<A: SigningAlgorithm> PartialEq for VerifyingKey<A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.pub_bytes == other.pub_bytes && self.thumbprint == other.thumbprint
+    }
 }
 
-/// Create a verifying key from raw public key bytes.
-///
-/// This is used internally for runtime verification.
-#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
-pub(crate) fn verifying_key_from_bytes<A>(pub_bytes: &[u8]) -> Option<VerifyingKey<A>>
-where
-    A: Algorithm + KeyOps,
-{
-    let inner = A::verifying_key_from_bytes(pub_bytes)?;
-    let thumbprint = compute_thumbprint::<A>(pub_bytes);
+impl<A: SigningAlgorithm> Eq for VerifyingKey<A> {}
 
-    Some(VerifyingKey {
-        inner,
-        pub_bytes: pub_bytes.to_vec(),
-        thumbprint,
-        _marker: PhantomData,
-    })
-}
-
-/// Create a signing key from raw private key bytes.
-///
-/// This reconstructs a [`SigningKey`] from its private key bytes,
-/// deriving the corresponding public key and thumbprint.
-///
-/// # Example
-///
-/// ```ignore
-/// use coz::{ES256, signing_key_from_bytes};
-/// let sk = signing_key_from_bytes::<ES256>(&prv_bytes).unwrap();
-/// let derived_pub = sk.verifying_key().public_key_bytes();
-/// ```
-pub fn signing_key_from_bytes<A>(prv_bytes: &[u8]) -> Option<SigningKey<A>>
-where
-    A: Algorithm + KeyOps,
-{
-    let inner = A::signing_key_from_bytes(prv_bytes)?;
-    let vk_inner = A::verifying_key_from_signing(&inner);
-    let pub_bytes = A::public_key_bytes(&vk_inner);
-    let thumbprint = compute_thumbprint::<A>(&pub_bytes);
-
-    Some(SigningKey {
-        inner,
-        verifying_key: VerifyingKey {
-            inner: vk_inner,
+impl<A: SigningAlgorithm> VerifyingKey<A> {
+    /// Construct a validated [`VerifyingKey`] from raw public key bytes.
+    ///
+    /// Runs `A::check_public` and computes the cached [`Thumbprint`].
+    pub fn from_bytes(pub_bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        let pub_bytes = pub_bytes.into();
+        A::check_public(&pub_bytes)?;
+        let thumbprint = typed_asymmetric_thumbprint::<A>(&pub_bytes)?;
+        Ok(Self {
             pub_bytes,
             thumbprint,
             _marker: PhantomData,
-        },
-    })
-}
+        })
+    }
 
-// ============================================================================
-// Runtime Key Operations (via Alg enum)
-// ============================================================================
-
-use crate::alg::Alg;
-
-/// A keypair with raw bytes for runtime use.
-///
-/// This struct holds the algorithm, public key bytes, and private key bytes
-/// for use when the algorithm is determined at runtime.
-#[derive(Debug, Clone)]
-pub struct KeyPair {
-    /// The algorithm used for this keypair.
-    pub alg: Alg,
-    /// Public key bytes (uncompressed format for ECDSA, raw for Ed25519).
-    pub pub_bytes: Vec<u8>,
-    /// Private key bytes (scalar for ECDSA, seed for Ed25519).
-    pub prv_bytes: Vec<u8>,
-    /// Key thumbprint.
-    pub thumbprint: Thumbprint,
-}
-
-impl Alg {
-    /// Generate a new keypair for this algorithm.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use coz::Alg;
-    ///
-    /// let keypair = Alg::ES256.generate_keypair();
-    /// assert_eq!(keypair.alg, Alg::ES256);
-    /// assert_eq!(keypair.pub_bytes.len(), 64); // ES256 pub size
-    /// ```
-    #[cfg(all(feature = "std", feature = "ecdsa", feature = "ed25519"))]
+    /// Borrow the raw public key bytes.
     #[must_use]
-    pub fn generate_keypair(self) -> KeyPair {
-        match self {
-            Self::ES256 => generate_keypair_impl::<crate::alg::ES256>(self),
-            Self::ES384 => generate_keypair_impl::<crate::alg::ES384>(self),
-            Self::ES512 => generate_keypair_impl::<crate::alg::ES512>(self),
-            Self::Ed25519 => generate_keypair_impl::<crate::alg::Ed25519>(self),
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.pub_bytes
+    }
+
+    /// Borrow the cached key [`Thumbprint`].
+    pub fn thumbprint(&self) -> &Thumbprint {
+        &self.thumbprint
+    }
+
+    /// Return the Coz algorithm wire name (e.g. `"ES256"`).
+    #[must_use]
+    pub const fn algorithm(&self) -> &'static str {
+        A::PARAMS.name
+    }
+
+    /// Verify `sig` over canonical digest `cad`.
+    #[must_use]
+    pub fn verify(&self, cad: &[u8], sig: &[u8]) -> bool {
+        if sig.len() != A::PARAMS.sig_size {
+            return false;
+        }
+        A::verify(&self.pub_bytes, cad, sig)
+    }
+
+    /// Convert to a public-only wire [`Key`].
+    #[must_use]
+    pub fn to_wire_key(&self) -> Key {
+        Key {
+            alg: Some(String::from(A::PARAMS.name)),
+            pub_key: Some(self.pub_bytes.clone()),
+            tmb: Some(self.thumbprint.clone()),
+            ..Key::default()
         }
     }
 
-    /// Derive public key bytes from private key bytes.
-    ///
-    /// Returns `None` if the private key bytes are invalid for this algorithm.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use coz::Alg;
-    ///
-    /// let keypair = Alg::ES256.generate_keypair();
-    /// let derived_pub = Alg::ES256.derive_public_key(&keypair.prv_bytes).unwrap();
-    /// assert_eq!(derived_pub, keypair.pub_bytes);
-    /// ```
-    pub fn derive_public_key(self, prv_bytes: &[u8]) -> Option<Vec<u8>> {
-        match self {
-            #[cfg(feature = "ecdsa")]
-            Self::ES256 => derive_public_impl::<crate::alg::ES256>(prv_bytes),
-            #[cfg(feature = "ecdsa")]
-            Self::ES384 => derive_public_impl::<crate::alg::ES384>(prv_bytes),
-            #[cfg(feature = "ecdsa")]
-            Self::ES512 => derive_public_impl::<crate::alg::ES512>(prv_bytes),
-            #[cfg(feature = "ed25519")]
-            Self::Ed25519 => derive_public_impl::<crate::alg::Ed25519>(prv_bytes),
-            #[allow(unreachable_patterns)]
-            _ => {
-                let _ = prv_bytes;
-                None
-            },
+    /// Cryptographically verify a Coz 1.0 envelope against this key without
+    /// requiring a [`Registry`].
+    pub fn verify_coz(&self, coz: &Coz) -> Result<bool> {
+        self.verify_coz_with_max_rvk(coz, DEFAULT_MAX_RVK_SIZE)
+    }
+
+    /// Same as [`VerifyingKey::verify_coz`] with an explicit `max_rvk_size`
+    /// byte limit (`0` disables the limit).
+    pub fn verify_coz_with_max_rvk(&self, coz: &Coz, max_rvk_size: usize) -> Result<bool> {
+        let Some(pay_bytes) = coz.pay.as_deref() else {
+            return Err(Error::MissingPay);
+        };
+        let parsed = Pay::parse_internal(pay_bytes, max_rvk_size, false)?;
+
+        if let Some(ref pay_alg) = parsed.alg {
+            if pay_alg != A::PARAMS.name {
+                return Err(Error::AlgorithmMismatch {
+                    key_alg: String::from(A::PARAMS.name),
+                    pay_alg: pay_alg.clone(),
+                });
+            }
+        }
+        if let Some(ref pay_tmb) = parsed.tmb {
+            if *pay_tmb != self.thumbprint {
+                return Err(Error::ThumbprintMismatch {
+                    expected: self.thumbprint.to_b64(),
+                    actual: pay_tmb.to_b64(),
+                });
+            }
+        }
+
+        let compacted = raw::compact_object(pay_bytes)?;
+        let cad = <A::Hash as HashAlgorithm>::hash(&compacted);
+        if let Some(ref given_cad) = coz.cad {
+            if given_cad.as_bytes() != cad.as_slice() {
+                return Err(Error::CadMismatch);
+            }
+        }
+        if let Some(ref given_czd) = coz.czd {
+            let sig_bytes = coz.sig.as_ref().map_or(&[][..], NonEmptyB64::as_bytes);
+            let cad_b64 = b64::encode(&cad);
+            let sig_b64 = b64::encode(sig_bytes);
+            let mut buf = Vec::with_capacity(20 + cad_b64.len() + sig_b64.len());
+            buf.extend_from_slice(br#"{"cad":""#);
+            buf.extend_from_slice(cad_b64.as_bytes());
+            buf.extend_from_slice(br#"","sig":""#);
+            buf.extend_from_slice(sig_b64.as_bytes());
+            buf.extend_from_slice(br#""}"#);
+            let expected_czd = <A::Hash as HashAlgorithm>::hash(&buf);
+            if given_czd.as_bytes() != expected_czd.as_slice() {
+                return Err(Error::CzdMismatch);
+            }
+        }
+
+        let Some(sig) = coz.sig.as_ref() else {
+            return Ok(false);
+        };
+        Ok(self.verify(&cad, sig.as_bytes()))
+    }
+}
+
+/// Strongly typed Coz 1.0 signing (private) key for algorithm `A`.
+///
+/// Private key bytes are held in [`Zeroizing`] and wiped on drop. Once marked
+/// revoked (via [`SigningKey::revoke`] or [`SigningKey::mark_revoked`]),
+/// signing operations return [`ErrorCode::Revoked`](crate::ErrorCode::Revoked).
+pub struct SigningKey<A: SigningAlgorithm> {
+    prv_bytes: Zeroizing<Vec<u8>>,
+    verifying_key: VerifyingKey<A>,
+    rvk: Option<Timestamp>,
+}
+
+impl<A: SigningAlgorithm> fmt::Debug for SigningKey<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigningKey")
+            .field("alg", &A::PARAMS.name)
+            .field("prv", &"[REDACTED]")
+            .field("verifying_key", &self.verifying_key)
+            .field("rvk", &self.rvk)
+            .finish()
+    }
+}
+
+impl<A: SigningAlgorithm> SigningKey<A> {
+    /// Generate a new random signing key using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn generate() -> Result<Self> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        Self::generate_with_rng(&mut rng)
+    }
+
+    /// Generate a new random signing key using a custom [`CryptoRng`].
+    pub fn generate_with_rng<R: Rng + CryptoRng>(rng: &mut R) -> Result<Self> {
+        let (prv, pub_bytes) = A::generate(rng)?;
+        let prv_bytes = Zeroizing::new(prv);
+        let verifying_key = VerifyingKey::<A>::from_bytes(pub_bytes)?;
+        Ok(Self {
+            prv_bytes,
+            verifying_key,
+            rvk: None,
+        })
+    }
+
+    /// Reconstruct a [`SigningKey`] from raw private key bytes, deriving and
+    /// validating the public key and thumbprint.
+    pub fn from_bytes(prv_bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        let prv_bytes = Zeroizing::new(prv_bytes.into());
+        A::check_private(&prv_bytes)?;
+        let pub_bytes = A::derive_public(&prv_bytes)?;
+        let verifying_key = VerifyingKey::<A>::from_bytes(pub_bytes)?;
+        Ok(Self {
+            prv_bytes,
+            verifying_key,
+            rvk: None,
+        })
+    }
+
+    /// Borrow the corresponding [`VerifyingKey`].
+    #[must_use]
+    pub fn verifying_key(&self) -> &VerifyingKey<A> {
+        &self.verifying_key
+    }
+
+    /// Borrow the cached [`Thumbprint`].
+    pub fn thumbprint(&self) -> &Thumbprint {
+        self.verifying_key.thumbprint()
+    }
+
+    /// Return the Coz algorithm wire name.
+    #[must_use]
+    pub const fn algorithm(&self) -> &'static str {
+        A::PARAMS.name
+    }
+
+    /// Borrow the raw private key bytes.
+    #[must_use]
+    pub fn private_key_bytes(&self) -> &[u8] {
+        &self.prv_bytes
+    }
+
+    /// Return the revocation timestamp, if revoked.
+    #[must_use]
+    pub const fn rvk(&self) -> Option<Timestamp> {
+        self.rvk
+    }
+
+    /// Return `true` if this signing key is revoked.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.rvk.is_some_and(Timestamp::is_revoke)
+    }
+
+    /// Mark this signing key as revoked at timestamp `rvk` (`>= 1`).
+    pub fn mark_revoked(&mut self, rvk: Timestamp) -> Result<()> {
+        if !rvk.is_revoke() {
+            return Err(Error::InvalidTimestamp("rvk timestamp must be >= 1".into()));
+        }
+        self.rvk = Some(rvk);
+        Ok(())
+    }
+
+    /// Convert to a wire [`Key`] (carrying `alg`, `prv`, `rvk`, `tmb`, `pub`).
+    #[must_use]
+    pub fn to_wire_key(&self) -> Key {
+        Key {
+            alg: Some(String::from(A::PARAMS.name)),
+            prv: Some(self.prv_bytes.clone()),
+            rvk: self.rvk,
+            tmb: Some(self.verifying_key.thumbprint.clone()),
+            pub_key: Some(self.verifying_key.pub_bytes.clone()),
+            ..Key::default()
         }
     }
 
-    /// Compute thumbprint from public key bytes.
+    /// Sign canonical digest `cad` using `rng`.
     ///
-    /// Returns `None` if the public key bytes are invalid for this algorithm.
-    pub fn compute_thumbprint(self, pub_bytes: &[u8]) -> Option<Thumbprint> {
-        compute_thumbprint_for_alg(self.name(), pub_bytes)
+    /// Refuses with [`ErrorCode::Revoked`](crate::ErrorCode::Revoked) if this
+    /// key has been revoked.
+    pub fn sign_with_rng<R: Rng + CryptoRng>(&self, cad: &[u8], rng: &mut R) -> Result<Vec<u8>> {
+        if self.is_revoked() {
+            return Err(Error::Revoked);
+        }
+        A::sign_with_pub_and_rng(&self.prv_bytes, &self.verifying_key.pub_bytes, cad, rng)
     }
-}
 
-/// Internal helper: generate keypair for a specific algorithm type.
-#[cfg(all(feature = "std", feature = "ecdsa", feature = "ed25519"))]
-fn generate_keypair_impl<A>(alg: Alg) -> KeyPair
-where
-    A: Algorithm + KeyOps,
-{
-    let sk = SigningKey::<A>::generate();
-    KeyPair {
-        alg,
-        pub_bytes: sk.verifying_key().public_key_bytes().to_vec(),
-        prv_bytes: sk.private_key_bytes().to_vec(),
-        thumbprint: sk.verifying_key().thumbprint().clone(),
+    /// Sign canonical digest `cad` using the OS CSPRNG.
+    ///
+    /// Refuses with [`ErrorCode::Revoked`](crate::ErrorCode::Revoked) if this
+    /// key has been revoked.
+    #[cfg(feature = "std")]
+    pub fn sign(&self, cad: &[u8]) -> Result<Vec<u8>> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        self.sign_with_rng(cad, &mut rng)
     }
-}
 
-/// Internal helper: derive public key bytes from private key bytes.
-#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
-fn derive_public_impl<A>(prv_bytes: &[u8]) -> Option<Vec<u8>>
-where
-    A: Algorithm + KeyOps,
-{
-    let sk = signing_key_from_bytes::<A>(prv_bytes)?;
-    Some(sk.verifying_key().public_key_bytes().to_vec())
+    /// Sign `pay` without modifying `pay.now`, using `rng`.
+    pub fn sign_pay_raw_with_rng<R: Rng + CryptoRng>(&self, pay: &Pay, rng: &mut R) -> Result<Coz> {
+        if self.is_revoked() {
+            return Err(Error::Revoked);
+        }
+        self.sign_pay_unchecked_rvk(pay, rng)
+    }
+
+    /// Sign `pay` without modifying `pay.now`, using the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn sign_pay_raw(&self, pay: &Pay) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        self.sign_pay_raw_with_rng(pay, &mut rng)
+    }
+
+    /// Sign `pay`, updating `pay.now` to `now` when non-zero, using `rng`.
+    pub fn sign_pay_with_rng<R: Rng + CryptoRng>(
+        &self,
+        pay: &mut Pay,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<Coz> {
+        if self.is_revoked() {
+            return Err(Error::Revoked);
+        }
+        let mut updated = pay.clone();
+        if let Some(n) = updated.now {
+            let ts = Timestamp::new(n)?;
+            if ts.as_u64() != 0 {
+                updated.now = Some(now.as_i64());
+            }
+        }
+        let coz = self.sign_pay_unchecked_rvk(&updated, rng)?;
+        pay.now = updated.now;
+        Ok(coz)
+    }
+
+    /// Sign `pay`, updating `pay.now` to current time when non-zero, using the
+    /// OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn sign_pay(&self, pay: &mut Pay) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let now = Timestamp::now()?;
+        self.sign_pay_with_rng(pay, now, &mut rng)
+    }
+
+    fn sign_pay_unchecked_rvk<R: Rng + CryptoRng>(&self, pay: &Pay, rng: &mut R) -> Result<Coz> {
+        if let Some(ref pay_alg) = pay.alg {
+            if pay_alg != A::PARAMS.name {
+                return Err(Error::AlgorithmMismatch {
+                    key_alg: String::from(A::PARAMS.name),
+                    pay_alg: pay_alg.clone(),
+                });
+            }
+        }
+        if let Some(ref pay_tmb) = pay.tmb {
+            if *pay_tmb != self.verifying_key.thumbprint {
+                return Err(Error::ThumbprintMismatch {
+                    expected: self.verifying_key.thumbprint.to_b64(),
+                    actual: pay_tmb.to_b64(),
+                });
+            }
+        }
+        let compacted = pay.to_json_bytes()?;
+        let cad = <A::Hash as HashAlgorithm>::hash(&compacted);
+        let sig =
+            A::sign_with_pub_and_rng(&self.prv_bytes, &self.verifying_key.pub_bytes, &cad, rng)?;
+        let sig_b64 = NonEmptyB64::new(sig)?;
+        Ok(Coz {
+            pay: Some(compacted),
+            sig: Some(sig_b64),
+            ..Coz::default()
+        })
+    }
+
+    /// Self-revoke this signing key at timestamp `now` (`>= 1`), setting
+    /// `self.rvk = Some(now)` atomically on success.
+    ///
+    /// Embeds `"pub"` in `pay` iff `pub.len() <= REVOKE_PUB_MAX` (`132` bytes).
+    /// Re-revoking an already revoked key succeeds and updates `self.rvk`.
+    pub fn revoke_with_rng<R: Rng + CryptoRng>(
+        &mut self,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<Coz> {
+        if !now.is_revoke() {
+            return Err(Error::InvalidTimestamp(
+                "revoke timestamp must be >= 1".into(),
+            ));
+        }
+        let mut pay = Pay::new();
+        pay.alg = Some(String::from(A::PARAMS.name));
+        pay.now = Some(now.as_i64());
+        pay.rvk = Some(now.as_i64());
+        pay.tmb = Some(self.verifying_key.thumbprint.clone());
+        if self.verifying_key.pub_bytes.len() <= REVOKE_PUB_MAX {
+            let mut encoded =
+                Vec::with_capacity(b64::encoded_len(self.verifying_key.pub_bytes.len()) + 2);
+            raw::encode_json_string(&b64::encode(&self.verifying_key.pub_bytes), &mut encoded);
+            pay.set_custom_raw("pub", encoded)?;
+        }
+        let coz = self.sign_pay_unchecked_rvk(&pay, rng)?;
+        self.rvk = Some(now);
+        Ok(coz)
+    }
+
+    /// Self-revoke this signing key at the current UTC timestamp using the OS
+    /// CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn revoke(&mut self) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let now = Timestamp::now()?;
+        self.revoke_with_rng(now, &mut rng)
+    }
+
+    /// Same as [`SigningKey::revoke_with_rng`], also attaching a public-only
+    /// wire [`Key`] in `coz.key`.
+    pub fn revoke_with_key_and_rng<R: Rng + CryptoRng>(
+        &mut self,
+        now: Timestamp,
+        rng: &mut R,
+    ) -> Result<Coz> {
+        let mut coz = self.revoke_with_rng(now, rng)?;
+        coz.key = Some(self.verifying_key.to_wire_key());
+        Ok(coz)
+    }
+
+    /// Same as [`SigningKey::revoke`], also attaching a public-only wire [`Key`]
+    /// in `coz.key`.
+    #[cfg(feature = "std")]
+    pub fn revoke_with_key(&mut self) -> Result<Coz> {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let now = Timestamp::now()?;
+        self.revoke_with_key_and_rng(now, &mut rng)
+    }
 }
 
 // ============================================================================
-// Tests
+// Unit Tests
 // ============================================================================
 
 #[cfg(all(test, feature = "std", feature = "ecdsa", feature = "ed25519"))]
 mod tests {
-    use sha2::Digest;
-
     use super::*;
-    use crate::alg::{ES256, ES384, ES512, Ed25519};
+    use crate::ErrorCode;
+    use crate::algs::ecdsa::{ES256, ES384, ES512};
+    use crate::algs::ed25519::Ed25519;
 
     #[test]
-    fn es256_generate_and_sign() {
-        let key = SigningKey::<ES256>::generate();
-        assert_eq!(key.algorithm(), "ES256");
-        assert_eq!(key.thumbprint().as_bytes().len(), 32);
+    fn typed_keys_generate_sign_verify_and_revoke() {
+        macro_rules! check_typed {
+            ($alg:ty, $tmb_len:expr, $sig_len:expr) => {{
+                let mut key = SigningKey::<$alg>::generate().unwrap();
+                assert_eq!(key.algorithm(), <$alg>::PARAMS.name);
+                assert_eq!(key.thumbprint().as_bytes().len(), $tmb_len);
 
-        let digest = sha2::Sha256::digest(b"test message");
-        let sig = key.sign(&digest);
-        assert_eq!(sig.len(), 64);
+                let cad = <$alg as SigningAlgorithm>::Hash::hash(b"test pay");
+                let sig = key.sign(&cad).unwrap();
+                assert_eq!(sig.len(), $sig_len);
+                assert!(key.verifying_key().verify(&cad, &sig));
 
-        assert!(key.verifying_key().verify(&digest, &sig));
-    }
+                // Tampered sig fails verification.
+                let mut bad = sig.clone();
+                bad[0] ^= 0xff;
+                assert!(!key.verifying_key().verify(&cad, &bad));
 
-    #[test]
-    fn es384_generate_and_sign() {
-        let key = SigningKey::<ES384>::generate();
-        assert_eq!(key.algorithm(), "ES384");
-        // ES384 thumbprint uses SHA-384 (48 bytes)
-        assert_eq!(key.thumbprint().as_bytes().len(), 48);
+                // Revoking marks key revoked and blocks future signing with ErrorCode::Revoked.
+                let rvk_coz = key.revoke_with_key().unwrap();
+                assert!(key.is_revoked());
+                assert!(key.verifying_key().verify_coz(&rvk_coz).unwrap());
+                let embedded = rvk_coz.key.as_ref().unwrap();
+                assert!(embedded.prv.is_none());
+                assert!(embedded.rvk.is_none());
+                assert_eq!(key.sign(&cad).unwrap_err().code(), ErrorCode::Revoked);
+            }};
+        }
 
-        let digest = sha2::Sha384::digest(b"test message");
-        let sig = key.sign(&digest);
-        assert_eq!(sig.len(), 96);
-
-        assert!(key.verifying_key().verify(&digest, &sig));
-    }
-
-    #[test]
-    fn es512_generate_and_sign() {
-        let key = SigningKey::<ES512>::generate();
-        assert_eq!(key.algorithm(), "ES512");
-        // ES512 thumbprint uses SHA-512 (64 bytes)
-        assert_eq!(key.thumbprint().as_bytes().len(), 64);
-
-        let digest = sha2::Sha512::digest(b"test message");
-        let sig = key.sign(&digest);
-        assert_eq!(sig.len(), 132);
-
-        assert!(key.verifying_key().verify(&digest, &sig));
-    }
-
-    #[test]
-    fn ed25519_generate_and_sign() {
-        let key = SigningKey::<Ed25519>::generate();
-        assert_eq!(key.algorithm(), "Ed25519");
-        assert_eq!(key.verifying_key().public_key_bytes().len(), 32);
-        // Ed25519 thumbprint uses SHA-512 (64 bytes)
-        assert_eq!(key.thumbprint().as_bytes().len(), 64);
-
-        // Ed25519 signs the message directly, not a digest
-        let msg = b"test message";
-        let sig = key.sign(msg);
-        assert_eq!(sig.len(), 64);
-
-        assert!(key.verifying_key().verify(msg, &sig));
-    }
-
-    #[test]
-    fn thumbprint_is_deterministic() {
-        let key1 = SigningKey::<ES256>::generate();
-        let key2 = SigningKey::<ES256>::generate();
-
-        // Different keys should have different thumbprints
-        assert_ne!(key1.thumbprint().as_bytes(), key2.thumbprint().as_bytes());
-
-        // Same key should produce same thumbprint
-        let tmb1 = key1.thumbprint().to_b64();
-        let tmb2 = key1.thumbprint().to_b64();
-        assert_eq!(tmb1, tmb2);
+        check_typed!(ES256, 32, 64);
+        check_typed!(ES384, 48, 96);
+        check_typed!(ES512, 64, 132);
+        check_typed!(Ed25519, 64, 64);
     }
 
     #[test]
     fn thumbprint_format() {
-        let key = SigningKey::<ES256>::generate();
+        let key = SigningKey::<ES256>::generate().unwrap();
         let tmb = key.thumbprint().to_b64();
-
-        // Should be 43 characters (32 bytes in base64 without padding)
         assert_eq!(tmb.len(), 43);
-        // Should not contain padding
         assert!(!tmb.contains('='));
-        // Should be URL-safe
         assert!(!tmb.contains('+'));
         assert!(!tmb.contains('/'));
     }
 
     #[test]
-    fn verify_wrong_signature_fails() {
-        let key = SigningKey::<ES256>::generate();
-        let digest = sha2::Sha256::digest(b"test message");
-        let sig = key.sign(&digest);
-
-        // Tamper with signature
-        let mut bad_sig = sig.clone();
-        bad_sig[0] ^= 0xff;
-
-        assert!(!key.verifying_key().verify(&digest, &bad_sig));
-    }
-
-    #[test]
-    fn verify_wrong_digest_fails() {
-        let key = SigningKey::<ES256>::generate();
-        let digest1 = sha2::Sha256::digest(b"message 1");
-        let digest2 = sha2::Sha256::digest(b"message 2");
-        let sig = key.sign(&digest1);
-
-        assert!(!key.verifying_key().verify(&digest2, &sig));
-    }
-
-    #[test]
-    fn signatures_are_low_s() {
-        // Generate many signatures and verify they're all low-S
-        for _ in 0..10 {
-            let key = SigningKey::<ES256>::generate();
-            let digest = sha2::Sha256::digest(b"test message");
-            let sig = key.sign(&digest);
-
-            // Parse signature and check it's already normalized
-            let parsed = p256::ecdsa::Signature::from_slice(&sig).unwrap();
-            // normalize_s is the identity on low-S signatures
-            assert!(
-                parsed.normalize_s() == parsed,
-                "Generated signature should be low-S"
-            );
-        }
-    }
-
-    #[test]
-    fn high_s_signature_rejected() {
-        use base64ct::{Base64UrlUnpadded, Encoding};
-
-        // Known high-S signature from Go reference (ExampleECDSAToLowSSig)
-        // This is a valid ECDSA signature with high-S that should be rejected
-        let high_s_sig = Base64UrlUnpadded::decode_vec(
-            "nN7tddth3aiSHaEh0WfhFzXFSSWuAfB7wdS_fUAc9kai2fBx9jXY8j-MWDZW-5Pm4AsX7ed5UQ9MAStNOMNa8g"
-        ).unwrap();
-
-        // Create a key for verification (won't match, but we're testing signature parsing)
-        let key = SigningKey::<ES256>::generate();
-        let digest = sha2::Sha256::digest(b"{}");
-
-        // Should be rejected because it's high-S
-        assert!(
-            !key.verifying_key().verify(&digest, &high_s_sig),
-            "High-S signature should be rejected"
-        );
+    fn wire_key_debug_redacts_private_material() {
+        let reg = Registry::standard();
+        let key = Key::generate("ES256", &reg).unwrap();
+        let dbg = format!("{key:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&b64::encode(key.prv.as_deref().unwrap())));
     }
 }

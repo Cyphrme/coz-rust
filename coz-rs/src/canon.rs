@@ -12,12 +12,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use digest::Digest;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "sha2")]
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
-use crate::alg::{Algorithm, DynHashAlg};
+use crate::alg::{DynHashAlg, HashAlgorithm, Registry, SigningAlgorithm};
 use crate::b64::{self, NonEmptyB64};
 use crate::error::{Error, Result};
 use crate::raw;
@@ -120,14 +119,24 @@ impl Czd {
     }
 
     /// Compute `czd` from `cad` and signature bytes using a compile-time
-    /// legacy [`Algorithm`].
-    pub fn compute<A: Algorithm>(cad: &Cad, sig: &[u8]) -> Self {
+    /// [`SigningAlgorithm`].
+    pub fn compute<A: SigningAlgorithm>(cad: &Cad, sig: &[u8]) -> Result<Self> {
         let cad_b64 = cad.to_b64();
         let sig_b64 = b64::encode(sig);
-        let canonical = format!(r#"{{"cad":"{cad_b64}","sig":"{sig_b64}"}}"#);
-
-        let hash = <A::Hasher>::digest(canonical.as_bytes());
-        Self::from_bytes(hash.to_vec())
+        let mut buf = Vec::with_capacity(20 + cad_b64.len() + sig_b64.len());
+        buf.extend_from_slice(br#"{"cad":""#);
+        buf.extend_from_slice(cad_b64.as_bytes());
+        buf.extend_from_slice(br#"","sig":""#);
+        buf.extend_from_slice(sig_b64.as_bytes());
+        buf.extend_from_slice(br#""}"#);
+        let digest = <A::Hash as HashAlgorithm>::hash(&buf);
+        if digest.is_empty() {
+            return Err(Error::UnknownAlg(format!(
+                "hash `{}` produced an empty digest",
+                A::Hash::PARAMS.name
+            )));
+        }
+        Ok(Self::from_bytes(digest))
     }
 
     /// Compute `czd` from `cad` and signature bytes using any Coz 1.0
@@ -266,57 +275,48 @@ pub fn gen_czd_with_hash(hash: &dyn DynHashAlg, cad: &[u8], sig: &[u8]) -> Resul
     Ok(Czd::from_bytes(digest))
 }
 
-/// Compute the canonical hash of JSON using a compile-time legacy [`Algorithm`].
-pub fn canonical_hash<A: Algorithm>(input: &[u8], fields: Option<&[&str]>) -> Result<Cad> {
+/// Compute the canonical hash of JSON using a compile-time [`SigningAlgorithm`].
+pub fn canonical_hash<A: SigningAlgorithm>(input: &[u8], fields: Option<&[&str]>) -> Result<Cad> {
     let canonical_bytes = canonical(input, fields)?;
-    let hash = <A::Hasher>::digest(&canonical_bytes);
-    Ok(Cad::from_bytes(hash.to_vec()))
+    let digest = <A::Hash as HashAlgorithm>::hash(&canonical_bytes);
+    if digest.is_empty() {
+        return Err(Error::UnknownAlg(format!(
+            "hash `{}` produced an empty digest",
+            A::Hash::PARAMS.name
+        )));
+    }
+    Ok(Cad::from_bytes(digest))
 }
 
-/// Compute the canonical hash with runtime algorithm dispatch.
-///
-/// Returns `None` for unknown algorithms.
-pub fn canonical_hash_for_alg(input: &[u8], alg: &str, fields: Option<&[&str]>) -> Option<Cad> {
-    #[cfg(feature = "sha2")]
-    {
-        use crate::alg::{ES256, ES384, ES512, Ed25519};
-
-        match alg {
-            "ES256" => canonical_hash::<ES256>(input, fields).ok(),
-            "ES384" => canonical_hash::<ES384>(input, fields).ok(),
-            "ES512" => canonical_hash::<ES512>(input, fields).ok(),
-            "Ed25519" => canonical_hash::<Ed25519>(input, fields).ok(),
-            _ => None,
+/// Resolve the [`DynHashAlg`] for `alg` (either a signing/symmetric algorithm's
+/// partner hash or a hash algorithm itself) strictly through `registry`.
+pub(crate) fn resolve_hash_alg<'a>(
+    registry: &'a Registry,
+    alg: &str,
+) -> Result<&'a dyn DynHashAlg> {
+    if let Some(params) = registry.params(alg) {
+        if let Some(hash) = registry.hash(params.hash) {
+            return Ok(hash);
         }
     }
-    #[cfg(not(feature = "sha2"))]
-    {
-        let _ = (input, alg, fields);
-        None
-    }
+    Err(Error::UnknownAlg(format!("unknown alg `{alg}`")))
 }
 
-/// Compute `czd` with runtime algorithm dispatch.
-///
-/// Returns `None` for unknown algorithms.
-pub fn czd_for_alg(cad: &Cad, sig: &[u8], alg: &str) -> Option<Czd> {
-    #[cfg(feature = "sha2")]
-    {
-        use crate::alg::{ES256, ES384, ES512, Ed25519};
+/// Compute the canonical hash with runtime algorithm dispatch through `registry`.
+pub fn canonical_hash_for_alg(
+    input: &[u8],
+    alg: &str,
+    fields: Option<&[&str]>,
+    registry: &Registry,
+) -> Result<Cad> {
+    let hash = resolve_hash_alg(registry, alg)?;
+    canonical_hash_with_hash(hash, input, fields)
+}
 
-        match alg {
-            "ES256" => Some(Czd::compute::<ES256>(cad, sig)),
-            "ES384" => Some(Czd::compute::<ES384>(cad, sig)),
-            "ES512" => Some(Czd::compute::<ES512>(cad, sig)),
-            "Ed25519" => Some(Czd::compute::<Ed25519>(cad, sig)),
-            _ => None,
-        }
-    }
-    #[cfg(not(feature = "sha2"))]
-    {
-        let _ = (cad, sig, alg);
-        None
-    }
+/// Compute `czd` with runtime algorithm dispatch through `registry`.
+pub fn czd_for_alg(cad: &Cad, sig: &[u8], alg: &str, registry: &Registry) -> Result<Czd> {
+    let hash = resolve_hash_alg(registry, alg)?;
+    gen_czd_with_hash(hash, cad.as_bytes(), sig)
 }
 
 /// Compute a hash using SHA-256 (for thumbprints).
@@ -333,9 +333,9 @@ pub fn hash_sha256(input: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::ErrorCode;
-    #[cfg(feature = "sha2")]
-    use crate::alg::ES256;
     use crate::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, Registry};
+    #[cfg(feature = "ecdsa")]
+    use crate::algs::ecdsa::ES256;
 
     struct DummyHash;
     impl HashAlgorithm for DummyHash {
@@ -433,7 +433,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "sha2")]
+    #[cfg(feature = "ecdsa")]
     #[test]
     fn canonical_hash_es256() {
         let json = br#"{"msg":"test","alg":"ES256"}"#;
@@ -449,12 +449,12 @@ mod tests {
         assert!(!b64.contains('='));
     }
 
-    #[cfg(feature = "sha2")]
+    #[cfg(feature = "ecdsa")]
     #[test]
     fn czd_compute() {
         let cad = Cad::from_bytes(vec![0; 32]);
         let sig = vec![0; 64];
-        let czd = Czd::compute::<ES256>(&cad, &sig);
+        let czd = Czd::compute::<ES256>(&cad, &sig).unwrap();
         assert_eq!(czd.as_bytes().len(), 32);
     }
 

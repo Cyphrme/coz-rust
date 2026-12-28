@@ -910,11 +910,11 @@ impl Registry {
         Self::default()
     }
 
-    /// Create a registry pre-populated with all built-in Coz 1.0 algorithms
-    /// enabled by the active Cargo features.
+    /// Create a registry pre-populated with all built-in Coz 1.0 hash and
+    /// asymmetric signing algorithms enabled by the active Cargo features.
     ///
-    /// Built-in signing algorithm families are wired into this constructor as
-    /// each family lands.
+    /// Symmetric signing algorithms are intentionally not pre-registered;
+    /// register them explicitly via [`Registry::register_sym`].
     #[must_use]
     pub fn standard() -> Self {
         #[allow(unused_mut)]
@@ -950,9 +950,25 @@ impl Registry {
             let _ = reg.register_sig::<crate::algs::ecdsa::ES512>();
         }
 
+        #[cfg(feature = "es256k")]
+        {
+            let _ = reg.register_sig::<crate::algs::es256k::ES256k>();
+        }
+
         #[cfg(feature = "ed25519")]
         {
             let _ = reg.register_sig::<crate::algs::ed25519::Ed25519>();
+            let _ = reg.register_sig::<crate::algs::ed25519::Ed25519ph>();
+        }
+
+        #[cfg(feature = "bls12-381")]
+        {
+            let _ = reg.register_sig::<crate::algs::bls12_381::Bls12_381>();
+        }
+
+        #[cfg(feature = "mldsa")]
+        {
+            let _ = reg.register_sig::<crate::algs::mldsa::Mldsa65Ed25519>();
         }
 
         reg
@@ -2427,5 +2443,53 @@ mod tests {
         assert_eq!(SigAlg::Ed25519.sig_size(), 64);
         assert_eq!(SigAlg::Ed25519.pub_size(), 32);
         assert_eq!(SigAlg::Ed25519.prv_size(), 32);
+    }
+
+    #[test]
+    fn standard_registry_registers_active_builtin_algs() {
+        let reg = Registry::standard();
+
+        let mut expected_hashes: Vec<&str> = Vec::new();
+        if cfg!(feature = "sha2") {
+            expected_hashes.extend(["SHA-224", "SHA-256", "SHA-384", "SHA-512"]);
+        }
+        if cfg!(feature = "sha3") {
+            expected_hashes.extend([
+                "SHA3-224", "SHA3-256", "SHA3-384", "SHA3-512", "SHAKE128", "SHAKE256",
+            ]);
+        }
+        if cfg!(feature = "blake3") {
+            expected_hashes.push("BLAKE3");
+        }
+        expected_hashes.sort_unstable();
+
+        let mut expected_sigs: Vec<&str> = Vec::new();
+        if cfg!(feature = "ecdsa") {
+            expected_sigs.extend(["ES256", "ES384", "ES512"]);
+        }
+        if cfg!(feature = "es256k") {
+            expected_sigs.push("ES256k");
+        }
+        if cfg!(feature = "ed25519") {
+            expected_sigs.extend(["Ed25519", "Ed25519ph"]);
+        }
+        if cfg!(feature = "bls12-381") {
+            expected_sigs.push("BLS12-381");
+        }
+        if cfg!(feature = "mldsa") {
+            expected_sigs.push("MLDSA65-Ed25519");
+        }
+        expected_sigs.sort_unstable();
+
+        let got_hashes: Vec<&str> = reg.hash_names().collect();
+        let got_sigs: Vec<&str> = reg.sig_names().collect();
+        let got_syms: Vec<&str> = reg.sym_names().collect();
+
+        assert_eq!(got_hashes, expected_hashes);
+        assert_eq!(got_sigs, expected_sigs);
+        assert!(
+            got_syms.is_empty(),
+            "Registry::standard() must not pre-register symmetric algorithms"
+        );
     }
 }

@@ -8,10 +8,10 @@
 //!   `NonEmptyB64` validation rules and round-trip invariants.
 //! - `vectors_json_schema_and_codes_valid` validates that `vectors.json` parses
 //!   cleanly and every referenced error code exists in [`ErrorCode`].
-//! - `vectors_json_conformance` executes every ES256, Ed25519, field-validation,
-//!   and Meta case in `vectors.json`, explicitly separating Layer 2 pending
-//!   algorithms (`Ed25519ph`, `BLS12-381`, `MLDSA65-Ed25519`) from permanently
-//!   deferred algorithms (`Ed448`, `Ed448ph`) and asserting exact pass counts.
+//! - `vectors_json_conformance` executes every enabled case in `vectors.json`
+//!   through [`Registry::standard()`], skipping only permanently deferred
+//!   algorithms (`Ed448`, `Ed448ph`) and algorithms whose Cargo feature is
+//!   disabled, and asserting exact pass counts.
 
 use std::collections::BTreeMap;
 
@@ -26,10 +26,6 @@ const VECTORS_JSON: &str = include_str!("fixtures/vectors.json");
 /// Algorithms intentionally deferred from the initial Coz 1.0 Rust scope.
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
 const DEFERRED_ALGS: &[&str] = &["Ed448", "Ed448ph"];
-
-/// Algorithms scheduled for Layer 2 nodes (Ed25519ph, BLS12-381, MLDSA65-Ed25519).
-#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
-const PENDING_LAYER2_ALGS: &[&str] = &["Ed25519ph", "BLS12-381", "MLDSA65-Ed25519"];
 
 #[derive(Debug, Deserialize)]
 struct ErrorsFixture {
@@ -98,10 +94,15 @@ fn is_deferred_case(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -
 }
 
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
-fn is_pending_layer2_case(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -> bool {
-    key_alg(case, keys)
-        .as_deref()
-        .is_some_and(|alg| PENDING_LAYER2_ALGS.contains(&alg))
+fn is_feature_disabled_case(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -> bool {
+    match key_alg(case, keys).as_deref() {
+        Some("ES256" | "ES384" | "ES512") => cfg!(not(feature = "ecdsa")),
+        Some("ES256k") => cfg!(not(feature = "es256k")),
+        Some("Ed25519" | "Ed25519ph") => cfg!(not(feature = "ed25519")),
+        Some("BLS12-381") => cfg!(not(feature = "bls12-381")),
+        Some("MLDSA65-Ed25519") => cfg!(not(feature = "mldsa")),
+        _ => false,
+    }
 }
 
 /// Execute a single conformance vector case against `coz-rs`, mirroring
@@ -187,8 +188,8 @@ fn run_case(
     }
 }
 
-/// Run all non-deferred, non-pending cases in `tests/fixtures/vectors.json`,
-/// returning `(passed, pending_layer2, deferred, failures)`.
+/// Run all non-deferred, feature-enabled cases in `tests/fixtures/vectors.json`,
+/// returning `(passed, feature_skipped, deferred, failures)`.
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
 fn run_vectors() -> (usize, usize, usize, Vec<String>) {
     let reg = coz_rs::Registry::standard();
@@ -196,7 +197,7 @@ fn run_vectors() -> (usize, usize, usize, Vec<String>) {
         serde_json::from_str(VECTORS_JSON).expect("vectors.json must parse");
 
     let mut passed = 0usize;
-    let mut pending_layer2 = 0usize;
+    let mut feature_skipped = 0usize;
     let mut deferred = 0usize;
     let mut failures = Vec::new();
 
@@ -205,8 +206,8 @@ fn run_vectors() -> (usize, usize, usize, Vec<String>) {
             deferred += 1;
             continue;
         }
-        if is_pending_layer2_case(case, &fixture.keys) {
-            pending_layer2 += 1;
+        if is_feature_disabled_case(case, &fixture.keys) {
+            feature_skipped += 1;
             continue;
         }
         let got = run_case(case, &fixture.keys, &reg);
@@ -227,7 +228,7 @@ fn run_vectors() -> (usize, usize, usize, Vec<String>) {
         }
     }
 
-    (passed, pending_layer2, deferred, failures)
+    (passed, feature_skipped, deferred, failures)
 }
 
 #[test]
@@ -415,24 +416,31 @@ proptest! {
 fn vectors_json_conformance() {
     let fixture: VectorsFixture =
         serde_json::from_str(VECTORS_JSON).expect("vectors.json must parse");
-    let (passed, pending_layer2, deferred, failures) = run_vectors();
+    let (passed, feature_skipped, deferred, failures) = run_vectors();
     assert!(
         failures.is_empty(),
-        "Coz 1.0 conformance: {passed} passed, {pending_layer2} pending Layer 2, {deferred} deferred, {} failed:\n{}",
+        "Coz 1.0 conformance: {passed} passed, {feature_skipped} feature-skipped, {deferred} deferred, {} failed:\n{}",
         failures.len(),
         failures.join("\n")
     );
     // Pin exact counts so cases can never be silently skipped.
-    // Total 119 cases = 93 passing (ES256 + Ed25519 + field validation + Meta)
-    //                 + 20 pending Layer 2 (7 BLS12-381 + 5 Ed25519ph + 8 MLDSA65-Ed25519)
+    // Total 119 cases = 113 non-deferred (75 ES256 + 7 Ed25519 + 5 Ed25519ph +
+    //                   8 MLDSA65-Ed25519 + 7 BLS12-381 + 11 Meta)
     //                 + 6 deferred (4 Ed448 + 2 Ed448ph).
-    assert_eq!(fixture.cases.len(), passed + pending_layer2 + deferred);
-    assert_eq!(passed, 93, "unexpected passing vector count");
-    assert_eq!(
-        pending_layer2, 20,
-        "unexpected pending Layer 2 vector count"
-    );
+    assert_eq!(fixture.cases.len(), passed + feature_skipped + deferred);
     assert_eq!(deferred, 6, "unexpected deferred vector count");
+
+    #[cfg(all(feature = "bls12-381", feature = "mldsa"))]
+    {
+        assert_eq!(feature_skipped, 0, "unexpected feature-skipped count");
+        assert_eq!(passed, 113, "unexpected passing vector count");
+    }
+
+    #[cfg(all(not(feature = "bls12-381"), feature = "mldsa"))]
+    {
+        assert_eq!(feature_skipped, 7, "unexpected feature-skipped count");
+        assert_eq!(passed, 106, "unexpected passing vector count");
+    }
 }
 
 // ============================================================================

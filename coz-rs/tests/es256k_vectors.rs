@@ -1422,9 +1422,11 @@ proptest! {
         // even if it happened to land on the curve, verification must still fail.
         prop_assert!(!ES256k::verify(&bad_pub, &msg, &sig1));
         if pub_flip_byte < 32 {
-            // Flipping X almost certainly leaves the curve; check_public must reject off-curve.
-            // (If by astronomically small chance it's on-curve, verify still failed above.)
-            let _ = ES256k::check_public(&bad_pub);
+            // Flipping a byte of X leaves the curve (or exceeds P), so check_public must reject.
+            prop_assert_eq!(
+                ES256k::check_public(&bad_pub).unwrap_err().code(),
+                ErrorCode::Key
+            );
         }
     }
 }

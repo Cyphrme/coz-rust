@@ -10,9 +10,9 @@
 //! - Escaped duplicates, nested/array duplicates, lone surrogates, invalid UTF-8, trailing data
 //! - `proptest` properties for `canonical` idempotency, `Pay` order stability, and no-panic fuzzing
 
-use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, Registry};
+use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, Registry, SigAlg, SigningAlgorithm};
 use coz_rs::canon::{canon, canonical, check_json_value, check_unique_members};
-use coz_rs::coz::{DEFAULT_MAX_RVK_SIZE, Pay, WireCoz};
+use coz_rs::coz::{DEFAULT_MAX_RVK_SIZE, Pay, PayBuilder, WireCoz};
 use coz_rs::{ErrorCode, NonEmptyB64, b64};
 use proptest::prelude::*;
 use serde::Deserialize;
@@ -144,10 +144,41 @@ impl HashAlgorithm for CustomTestHash {
     }
 }
 
+struct TestEs256;
+
+impl SigningAlgorithm for TestEs256 {
+    const PARAMS: AlgParams = SigAlg::Es256.params();
+
+    type Hash = TestSha256;
+
+    fn generate<R: rand_core::Rng + rand_core::CryptoRng>(
+        _rng: &mut R,
+    ) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
+        Ok((vec![0u8; 32], vec![0u8; 64]))
+    }
+
+    fn derive_public(_prv: &[u8]) -> coz_rs::Result<Vec<u8>> {
+        Ok(vec![0u8; 64])
+    }
+
+    fn sign_with_rng<R: rand_core::Rng + rand_core::CryptoRng>(
+        _prv: &[u8],
+        _cad: &[u8],
+        _rng: &mut R,
+    ) -> coz_rs::Result<Vec<u8>> {
+        Ok(vec![0u8; 64])
+    }
+
+    fn verify(_pub_key: &[u8], _cad: &[u8], _sig: &[u8]) -> bool {
+        false
+    }
+}
+
 fn test_registry() -> Registry {
     let mut reg = Registry::new();
     reg.register_hash::<TestSha256>().unwrap();
     reg.register_hash::<CustomTestHash>().unwrap();
+    reg.register_sig::<TestEs256>().unwrap();
     reg
 }
 
@@ -709,6 +740,192 @@ fn meta_with_alg_hash_alg_and_error_cases() {
         err.to_string().contains("/can/1: must be a string"),
         "unexpected error text: {err}"
     );
+}
+
+// ============================================================================
+// 2b. Rework regression tests: Registry allowlist, serde Pay, extra/raw_custom, Coz::sign
+// ============================================================================
+
+#[test]
+fn registry_is_strict_allowlist_for_meta() {
+    let reg = test_registry();
+
+    // `SHA-256` and `ES256` are registered, but `BLS12-381` and `ES256k` are NOT —
+    // even though their partner hash is `SHA-256`, `meta` MUST reject them with UNKNOWN_ALG.
+    for unreg_alg in ["BLS12-381", "ES256k"] {
+        let coz =
+            WireCoz::from_json_bytes(format!(r#"{{"pay":{{"alg":"{unreg_alg}"}}}}"#).as_bytes())
+                .unwrap();
+        assert_eq!(
+            coz.meta(&reg).unwrap_err().code(),
+            ErrorCode::UnknownAlg,
+            "unregistered {unreg_alg} via pay.alg must fail"
+        );
+        let no_alg = WireCoz::from_json_bytes(br#"{"pay":{}}"#).unwrap();
+        assert_eq!(
+            no_alg
+                .meta_with_alg(&reg, Some(unreg_alg))
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg,
+            "unregistered {unreg_alg} via alg_override must fail"
+        );
+    }
+
+    // An empty registry rejects even ES256 and SHA-256.
+    let empty = Registry::new();
+    let es256 = WireCoz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#).unwrap();
+    assert_eq!(
+        es256.meta(&empty).unwrap_err().code(),
+        ErrorCode::UnknownAlg
+    );
+    assert_eq!(
+        WireCoz::from_json_bytes(br#"{"pay":{}}"#)
+            .unwrap()
+            .meta_with_alg(&empty, Some("SHA-256"))
+            .unwrap_err()
+            .code(),
+        ErrorCode::UnknownAlg
+    );
+}
+
+#[test]
+fn pay_serde_round_trip_matches_wire_bytes_and_strict_validation() {
+    let raw = r#"{"z":1,"alg":"ES256","n":12345678901234567890,"f":1.0,"e":1e2,"s":"<&>\u0041","m":{"b":1,"a":2}}"#;
+    let pay: Pay = serde_json::from_str(raw).unwrap();
+    assert_eq!(
+        pay.can(),
+        Some(
+            &[
+                "z".into(),
+                "alg".into(),
+                "n".into(),
+                "f".into(),
+                "e".into(),
+                "s".into(),
+                "m".into()
+            ][..]
+        )
+    );
+    assert_eq!(
+        pay.custom_field("n"),
+        Some(b"12345678901234567890".as_slice())
+    );
+
+    // serde_json::to_string / to_vec must match to_json_bytes() byte-for-byte
+    let via_to_string = serde_json::to_string(&pay).unwrap();
+    let via_to_vec = serde_json::to_vec(&pay).unwrap();
+    let via_to_json = pay.to_json_bytes().unwrap();
+    assert_eq!(via_to_string, raw);
+    assert_eq!(via_to_vec, via_to_json);
+
+    // serde_json::to_value must also include raw_custom fields
+    let val = serde_json::to_value(&pay).unwrap();
+    assert_eq!(val.get("z"), Some(&serde_json::json!(1)));
+    assert_eq!(val.get("alg"), Some(&serde_json::json!("ES256")));
+
+    // Mutated Pay serializes via serde_json in PR #196 order
+    let mut mutated = pay;
+    mutated.msg = Some("hi <&>".into());
+    assert_eq!(
+        serde_json::to_string(&mutated).unwrap(),
+        format!(
+            r#"{{"z":1,"alg":"ES256","n":12345678901234567890,"f":1.0,"e":1e2,"s":"<&>\u0041","m":{{"b":1,"a":2}},"msg":"hi <&>"}}"#
+        )
+    );
+
+    // Strict Coz 1.0 rejections through serde_json::from_str::<Pay>
+    let oversized_rvk = String::from_utf8(build_pay_of_exact_len(1, 2049)).unwrap();
+    for bad in [
+        r#"null"#,
+        r#"[]"#,
+        r#"5"#,
+        r#"{"alg":null}"#,
+        r#"{"alg":""}"#,
+        r#"{"now":null}"#,
+        r#"{"now":-0}"#,
+        r#"{"now":1.0}"#,
+        r#"{"now":1e2}"#,
+        r#"{"now":9007199254740992}"#,
+        r#"{"rvk":null}"#,
+        r#"{"tmb":null}"#,
+        r#"{"tmb":""}"#,
+        r#"{"tmb":"hOl"}"#,
+        r#"{"typ":null}"#,
+        r#"{"msg":null}"#,
+        r#"{"dig":null}"#,
+        r#"{"dig":""}"#,
+        r#"{"dig":"x"}"#,
+        r#"{"alg":"ES256","\u0061lg":"ES384"}"#,
+        r#"{"a":{"b":1,"b":2}}"#,
+        oversized_rvk.as_str(),
+    ] {
+        assert!(
+            serde_json::from_str::<Pay>(bad).is_err(),
+            "serde_json::from_str::<Pay> must reject {bad}"
+        );
+    }
+}
+
+#[test]
+fn pay_extra_and_raw_custom_never_contradict_or_duplicate() {
+    // Updating a key previously inserted into `pay.extra` via `set_custom_raw`
+    // must replace it cleanly without causing a spurious ErrorCode::Duplicate.
+    let mut pay = Pay::new();
+    pay.alg = Some("ES256".into());
+    pay.extra.insert("k".into(), serde_json::json!(1));
+    assert!(pay.has_custom("k"));
+
+    pay.set_custom_raw("k", b"2".to_vec()).unwrap();
+    assert!(pay.has_custom("k"));
+    assert_eq!(pay.custom_field("k"), Some(b"2".as_slice()));
+    assert_eq!(pay.to_json_bytes().unwrap(), br#"{"alg":"ES256","k":2}"#);
+    assert_eq!(
+        serde_json::to_string(&pay).unwrap(),
+        r#"{"alg":"ES256","k":2}"#
+    );
+
+    // PayBuilder::field populates raw_custom so custom_field / has_custom agree
+    let mut built = PayBuilder::new()
+        .alg("ES256")
+        .field("x", serde_json::json!({"a": 1}))
+        .build();
+    assert!(built.has_custom("x"));
+    assert_eq!(built.custom_field("x"), Some(br#"{"a":1}"#.as_slice()));
+    built.set_custom_raw("x", b"99".to_vec()).unwrap();
+    assert_eq!(built.to_json_bytes().unwrap(), br#"{"alg":"ES256","x":99}"#);
+
+    // remove_custom removes from extra even when only extra was populated
+    let mut extra_only = Pay::new();
+    extra_only
+        .extra
+        .insert("only".into(), serde_json::json!("v"));
+    assert_eq!(
+        extra_only.remove_custom("only").as_deref(),
+        Some(br#""v""#.as_slice())
+    );
+    assert!(!extra_only.has_custom("only"));
+    assert_eq!(extra_only.to_json_bytes().unwrap(), b"{}");
+}
+
+#[cfg(all(feature = "std", feature = "ecdsa"))]
+#[test]
+fn legacy_coz_sign_preserves_raw_custom_and_can_order() {
+    use coz_rs::{Coz, ES256, SigningKey, canonical_hash};
+
+    let key = SigningKey::<ES256>::generate();
+    let input =
+        br#"{"z":1,"alg":"ES256","n":12345678901234567890,"f":1.0,"e":1e2,"s":"<&>\u0041"}"#;
+    let pay = Pay::from_json_bytes(input).unwrap();
+    let expected_cad = canonical_hash::<ES256>(input, None).unwrap();
+
+    let signed = Coz::sign(pay, &key).unwrap();
+    assert!(signed.verify(key.verifying_key()));
+    assert_eq!(signed.cad(), &expected_cad);
+
+    let serialized = serde_json::to_string(&signed).unwrap();
+    assert!(serialized.contains(r#""z":1"#));
+    assert!(serialized.contains(r#""n":12345678901234567890"#));
 }
 
 // ============================================================================

@@ -60,6 +60,9 @@ fuzz_target!(|data: &[u8]| {
 
     if let Ok(ts) = serde_json::from_slice::<Timestamp>(data) {
         assert!(ts.as_u64() <= MAX_SAFE_TIMESTAMP);
+        let strict = Timestamp::parse_json_bytes(data)
+            .expect("serde-accepted Timestamp input must also pass parse_json_bytes");
+        assert_eq!(strict, ts);
         let serialized =
             serde_json::to_vec(&ts).expect("serde-accepted Timestamp must serialize cleanly");
         let reparsed = Timestamp::parse_json_bytes(&serialized)

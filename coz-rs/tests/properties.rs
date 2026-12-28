@@ -466,6 +466,11 @@ proptest! {
                 prop_assert_eq!(err.code(), ErrorCode::Timestamp);
             }
         }
+        if let Ok(ts) = serde_json::from_slice::<Timestamp>(&raw) {
+            let strict = Timestamp::parse_json_bytes(&raw)
+                .expect("serde-accepted Timestamp must also pass parse_json_bytes");
+            prop_assert_eq!(strict, ts);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Error types and canonical Coz 1.0 error codes.
 //!
 //! Coz 1.0 defines 16 canonical error codes (matching `test/errors.json` in
-//! `Cyphrme/Coz`). Every [`Error`] produced by `coz-rs` maps cleanly to one of
+//! `Cyphrme/Coz`). Every [`enum@Error`] produced by `coz-rs` maps cleanly to one of
 //! these [`ErrorCode`] values via [`Error::code`].
 //!
 //! A signature that fails cryptographic verification is **not** an error in

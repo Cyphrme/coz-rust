@@ -12,7 +12,8 @@
 //! This module provides two validated types:
 //!
 //! - [`B64`]: allows empty bytes (`""`), intended for custom application structs.
-//! - [`NonEmptyB64`]: rejects empty bytes (`""`) with [`ErrorCode::Empty`],
+//! - [`NonEmptyB64`]: rejects empty bytes (`""`) with
+//!   [`ErrorCode::Empty`](crate::ErrorCode::Empty),
 //!   enforcing Coz 1.0's non-empty rule for standard binary fields (`cad`,
 //!   `sig`, `czd`, `tmb`, `dig`, `pub`, `prv`).
 //!

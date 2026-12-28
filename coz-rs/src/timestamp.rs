@@ -6,7 +6,8 @@
 //!
 //! Canonical JSON parsing rejects `-0`, negative numbers, floats (`1.0`),
 //! scientific notation (`1e2`), leading zeros (`01`), explicit `+` signs,
-//! `null`, strings, and out-of-range values with [`ErrorCode::Timestamp`].
+//! `null`, strings, and out-of-range values with
+//! [`ErrorCode::Timestamp`](crate::ErrorCode::Timestamp).
 
 use alloc::format;
 use alloc::string::String;

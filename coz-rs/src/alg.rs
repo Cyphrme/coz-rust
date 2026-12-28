@@ -479,8 +479,8 @@ pub trait HmacHashAlgorithm: HashAlgorithm {
 /// Open trait for asymmetric Coz signing algorithms.
 ///
 /// Coz checks key and signature lengths against `PARAMS` at the wire boundary,
-/// and algorithms also enforce cryptographic key validity in [`check_public`]
-/// and [`check_private`].
+/// and algorithms also enforce cryptographic key validity in
+/// [`SigningAlgorithm::check_public`] and [`SigningAlgorithm::check_private`].
 ///
 /// Signing accepts a [`CryptoRng`] so hedged schemes (such as FIPS 204
 /// `MLDSA65-Ed25519`) work cleanly in `#![no_std]` environments; deterministic

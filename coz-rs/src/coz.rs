@@ -16,8 +16,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-#[cfg(feature = "std")]
-use indexmap::IndexMap;
 use rand_core::{CryptoRng, Rng};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -36,21 +34,6 @@ use crate::timestamp::Timestamp;
 /// Coz 1.0's `MaxRvkSize = 2048`. Pass `0` to disable the limit.
 pub const DEFAULT_MAX_RVK_SIZE: usize = 2048;
 
-#[cfg(feature = "std")]
-type ExtraMap = IndexMap<String, Value>;
-#[cfg(not(feature = "std"))]
-type ExtraMap = alloc::collections::BTreeMap<String, Value>;
-
-#[cfg(feature = "std")]
-fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
-    m.shift_remove(key)
-}
-
-#[cfg(not(feature = "std"))]
-fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
-    m.remove(key)
-}
-
 // ============================================================================
 // Pay - Payload
 // ============================================================================
@@ -66,7 +49,7 @@ fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
 /// Calling [`Pay::to_json_bytes`] preserves the original order of surviving
 /// fields and appends any fields added after parsing (Go PR #196), without
 /// HTML-escaping `<`, `>`, or `&`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Pay {
     /// Algorithm name (e.g., `"ES256"`).
     pub alg: Option<String>,
@@ -88,10 +71,6 @@ pub struct Pay {
 
     /// Bare `b64ut` digest of external content.
     pub dig: Option<Vec<u8>>,
-
-    /// Additional custom fields (legacy map; prefer [`Pay::set_custom_raw`] /
-    /// [`Pay::set_custom_value`]).
-    pub extra: ExtraMap,
 
     /// Order-preserving raw compacted JSON bytes for custom fields (`#![no_std]`).
     raw_custom: Vec<(String, Vec<u8>)>,
@@ -170,11 +149,10 @@ impl Pay {
         &self.raw_custom
     }
 
-    /// Return `true` if a custom field with `name` is present (in either raw
-    /// custom storage or legacy `extra`).
+    /// Return `true` if a custom field with `name` is present.
     #[must_use]
     pub fn has_custom(&self, name: &str) -> bool {
-        self.raw_custom.iter().any(|(k, _)| k == name) || self.extra.contains_key(name)
+        self.raw_custom.iter().any(|(k, _)| k == name)
     }
 
     /// Look up the raw compacted JSON bytes of a custom field by name.
@@ -190,12 +168,10 @@ impl Pay {
     ///
     /// Validates and compacts `raw_json` (enforcing UTF-8, RFC 8259 syntax,
     /// no lone surrogates, and no nested duplicates) while preserving exact
-    /// value spellings. Removes any colliding key from legacy `extra` so
-    /// updating an existing custom field never causes a duplicate error.
+    /// value spellings.
     pub fn set_custom_raw(&mut self, name: impl Into<String>, raw_json: Vec<u8>) -> Result<()> {
         let compacted = raw::compact_value(&raw_json)?;
         let name = name.into();
-        let _ = map_remove(&mut self.extra, &name);
         if let Some((_, existing)) = self.raw_custom.iter_mut().find(|(k, _)| *k == name) {
             *existing = compacted;
         } else {
@@ -215,20 +191,15 @@ impl Pay {
         self.set_custom_raw(name, raw_json)
     }
 
-    /// Remove a custom field by name (from raw custom storage and legacy
-    /// `extra`).
+    /// Remove a custom field by name, returning its raw compacted JSON bytes.
     pub fn remove_custom(&mut self, name: &str) -> Option<Vec<u8>> {
-        let removed_extra = map_remove(&mut self.extra, name);
-        if let Some(pos) = self.raw_custom.iter().position(|(k, _)| k == name) {
-            return Some(self.raw_custom.remove(pos).1);
-        }
-        removed_extra.and_then(|v| serde_json::to_vec(&v).ok())
+        let pos = self.raw_custom.iter().position(|(k, _)| k == name)?;
+        Some(self.raw_custom.remove(pos).1)
     }
 
-    /// Remove all custom fields (both raw custom storage and legacy `extra`).
+    /// Remove all custom fields.
     pub fn clear_custom(&mut self) {
         self.raw_custom.clear();
-        self.extra.clear();
     }
 
     /// Strictly parse a Coz 1.0 `pay` JSON object using [`DEFAULT_MAX_RVK_SIZE`]
@@ -376,13 +347,6 @@ impl Pay {
         // Order-preserving raw custom fields (validating each raw JSON value).
         for (name, raw_val) in &self.raw_custom {
             let compacted = raw::compact_value(raw_val)?;
-            push_unique(name.clone(), compacted)?;
-        }
-
-        // Legacy `extra` custom fields, if any were inserted directly via `.extra`.
-        for (name, val) in &self.extra {
-            let serialized = serde_json::to_vec(val)?;
-            let compacted = raw::compact_value(&serialized)?;
             push_unique(name.clone(), compacted)?;
         }
 

@@ -73,6 +73,151 @@ fn validate_genus_family(name: &str, genus: GenAlg, family: FamAlg) -> Result<()
     Ok(())
 }
 
+const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn const_bytes_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn const_bytes_contains(haystack: &[u8], needle: u8) -> bool {
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const fn assert_valid_alg_name(name: &str) {
+    let bytes = name.as_bytes();
+    assert!(!bytes.is_empty(), "Coz alg name must not be empty");
+    assert!(
+        !const_bytes_contains(bytes, b':'),
+        "Coz alg name must not contain ':'"
+    );
+    assert!(
+        !const_bytes_eq(bytes, b"coz"),
+        "Coz alg name must not be reserved \"coz\""
+    );
+    assert!(
+        !const_bytes_starts_with(bytes, b"Unknown"),
+        "Coz alg name must not start with \"Unknown\""
+    );
+}
+
+const fn assert_valid_genus_family(genus: GenAlg, family: FamAlg) {
+    let g = genus.as_str().as_bytes();
+    assert!(
+        !g.is_empty() && !const_bytes_starts_with(g, b"Unknown"),
+        "Coz alg must have a valid non-empty, non-Unknown genus"
+    );
+    let f = family.as_str().as_bytes();
+    assert!(
+        !f.is_empty() && !const_bytes_starts_with(f, b"Unknown"),
+        "Coz alg must have a valid non-empty, non-Unknown family"
+    );
+}
+
+/// Compile-time invariant check for asymmetric [`SigningAlgorithm`] parameters,
+/// matching [`Registry::register_sig`].
+pub(crate) const fn assert_valid_sig_params(p: AlgParams, hash_p: AlgParams) {
+    assert_valid_alg_name(p.name);
+    assert_valid_genus_family(p.genus, p.family);
+    assert!(
+        matches!(p.use_kind, AlgUse::Sig) && !p.is_symmetric,
+        "SigningAlgorithm requires use_kind == AlgUse::Sig and is_symmetric == false"
+    );
+    assert!(
+        !const_bytes_eq(p.family.as_str().as_bytes(), b"SHA"),
+        "SigningAlgorithm cannot use hash family \"SHA\""
+    );
+    assert!(
+        const_bytes_eq(p.hash.as_bytes(), hash_p.name.as_bytes()),
+        "SigningAlgorithm requires A::PARAMS.hash == A::Hash::PARAMS.name"
+    );
+    assert!(
+        p.hash_size > 0 && p.hash_size == hash_p.hash_size,
+        "SigningAlgorithm requires positive hash_size matching A::Hash::PARAMS.hash_size"
+    );
+    assert!(
+        p.pub_size > 0 && p.prv_size > 0 && p.sig_size > 0,
+        "SigningAlgorithm requires positive pub_size, prv_size, and sig_size"
+    );
+    assert!(
+        p.hash_size_b64 == b64_encoded_len(p.hash_size)
+            && p.pub_size_b64 == b64_encoded_len(p.pub_size)
+            && p.prv_size_b64 == b64_encoded_len(p.prv_size)
+            && p.sig_size_b64 == b64_encoded_len(p.sig_size),
+        "SigningAlgorithm requires exact b64 encoded lengths in A::PARAMS"
+    );
+}
+
+/// Compile-time invariant check for [`SymmetricAlgorithm`] parameters,
+/// matching [`Registry::register_sym`].
+#[cfg(feature = "symmetric")]
+pub(crate) const fn assert_valid_sym_params(p: AlgParams, hash_p: AlgParams) {
+    assert_valid_alg_name(p.name);
+    assert_valid_genus_family(p.genus, p.family);
+    assert!(
+        matches!(p.use_kind, AlgUse::Sig),
+        "SymmetricKey requires S::PARAMS.use_kind == AlgUse::Sig"
+    );
+    assert!(
+        p.curve.is_none(),
+        "SymmetricKey requires S::PARAMS.curve.is_none()"
+    );
+    assert!(
+        p.is_symmetric && p.pub_size == 0 && p.pub_size_b64 == 0,
+        "SymmetricKey requires S::PARAMS.is_symmetric == true and pub_size == 0"
+    );
+    assert!(
+        p.prv_size >= MIN_SYM_PRV_SIZE,
+        "SymmetricKey requires S::PARAMS.prv_size >= MIN_SYM_PRV_SIZE (16 bytes)"
+    );
+    assert!(
+        p.sig_size > 0 && p.hash_size > 0,
+        "SymmetricKey requires positive sig_size and hash_size"
+    );
+    assert!(
+        const_bytes_eq(p.hash.as_bytes(), hash_p.name.as_bytes()),
+        "SymmetricKey requires S::PARAMS.hash == S::Hash::PARAMS.name"
+    );
+    assert!(
+        p.hash_size == hash_p.hash_size,
+        "SymmetricKey requires S::PARAMS.hash_size == S::Hash::PARAMS.hash_size"
+    );
+    assert!(
+        p.hash_size_b64 == b64_encoded_len(p.hash_size)
+            && p.prv_size_b64 == b64_encoded_len(p.prv_size)
+            && p.sig_size_b64 == b64_encoded_len(p.sig_size),
+        "SymmetricKey requires exact b64 encoded lengths in S::PARAMS"
+    );
+}
+
 // ============================================================================
 // Metadata types (Family, Genus, Use, Curve, AlgParams)
 // ============================================================================

@@ -646,6 +646,9 @@ impl Key {
             return false;
         };
         let digest = hash.hash(VALID_TEST_MSG);
+        if digest.is_empty() {
+            return false;
+        }
         let Ok(sig) = self.sign_with_rng(&digest, registry, rng) else {
             return false;
         };
@@ -1067,6 +1070,12 @@ impl Key {
             .ok_or_else(|| Error::UnknownAlg("SignPay: alg must be set".into()))?;
         let hash = resolve_hash_alg(registry, alg_name)?;
         let cad = hash.hash(&compacted);
+        if cad.is_empty() {
+            return Err(Error::UnknownAlg(format!(
+                "hash `{}` produced an empty digest",
+                hash.params().name
+            )));
+        }
         let sig = self.sign_with_rng(&cad, registry, rng)?;
         let sig_b64 = NonEmptyB64::new(sig)?;
 
@@ -1312,10 +1321,14 @@ impl<A: SigningAlgorithm> PartialEq for VerifyingKey<A> {
 impl<A: SigningAlgorithm> Eq for VerifyingKey<A> {}
 
 impl<A: SigningAlgorithm> VerifyingKey<A> {
+    /// Compile-time invariant check enforced by every constructor.
+    const VALID_PARAMS: () = crate::alg::assert_valid_sig_params(A::PARAMS, A::Hash::PARAMS);
+
     /// Construct a validated [`VerifyingKey`] from raw public key bytes.
     ///
     /// Runs `A::check_public` and computes the cached [`Thumbprint`].
     pub fn from_bytes(pub_bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        let () = Self::VALID_PARAMS;
         let pub_bytes = pub_bytes.into();
         A::check_public(&pub_bytes)?;
         let thumbprint = typed_asymmetric_thumbprint::<A>(&pub_bytes)?;
@@ -1396,6 +1409,12 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 
         let compacted = raw::compact_object(pay_bytes)?;
         let cad = <A::Hash as HashAlgorithm>::hash(&compacted);
+        if cad.is_empty() {
+            return Err(Error::UnknownAlg(format!(
+                "hash `{}` produced an empty digest",
+                A::Hash::PARAMS.name
+            )));
+        }
         if let Some(ref given_cad) = coz.cad {
             if given_cad.as_bytes() != cad.as_slice() {
                 return Err(Error::CadMismatch);
@@ -1412,6 +1431,12 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
             buf.extend_from_slice(sig_b64.as_bytes());
             buf.extend_from_slice(br#""}"#);
             let expected_czd = <A::Hash as HashAlgorithm>::hash(&buf);
+            if expected_czd.is_empty() {
+                return Err(Error::UnknownAlg(format!(
+                    "hash `{}` produced an empty digest",
+                    A::Hash::PARAMS.name
+                )));
+            }
             if given_czd.as_bytes() != expected_czd.as_slice() {
                 return Err(Error::CzdMismatch);
             }
@@ -1429,6 +1454,95 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 /// Private key bytes are held in [`Zeroizing`] and wiped on drop. Once marked
 /// revoked (via [`SigningKey::revoke`] or [`SigningKey::mark_revoked`]),
 /// signing operations return [`ErrorCode::Revoked`](crate::ErrorCode::Revoked).
+///
+/// Every constructor enforces compile-time `VALID_PARAMS` assertions matching
+/// [`Registry::register_sig`] (valid non-empty Coz `alg` name, valid genus and
+/// non-`SHA` family, `AlgUse::Sig`, `!is_symmetric`, partner hash consistency,
+/// positive key/signature/hash sizes, and exact `*_b64` encoded lengths).
+///
+/// # Examples
+///
+/// Constructing a valid custom [`SigningAlgorithm`] succeeds:
+///
+/// ```
+/// use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, SigningAlgorithm};
+/// use coz_rs::rand_core::{CryptoRng, Rng};
+/// use coz_rs::SigningKey;
+///
+/// struct DummyHash;
+/// impl HashAlgorithm for DummyHash {
+///     const PARAMS: AlgParams = AlgParams::hash("DHash", GenAlg::Sha2, FamAlg::Sha, 32);
+///     fn hash(_: &[u8]) -> Vec<u8> { vec![0x42u8; 32] }
+/// }
+///
+/// struct ValidSig;
+/// impl SigningAlgorithm for ValidSig {
+///     const PARAMS: AlgParams = AlgParams::signing(
+///         "SIG-OK",
+///         GenAlg::Custom("TEST"),
+///         FamAlg::Custom("TEST"),
+///         None,
+///         "DHash",
+///         32,
+///         32,
+///         32,
+///         64,
+///     );
+///     type Hash = DummyHash;
+///     fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
+///         Ok((vec![1u8; 32], vec![2u8; 32]))
+///     }
+///     fn derive_public(_prv: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![2u8; 32]) }
+///     fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> coz_rs::Result<Vec<u8>> {
+///         Ok(vec![3u8; 64])
+///     }
+///     fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool { true }
+/// }
+///
+/// let key = SigningKey::<ValidSig>::from_bytes([1u8; 32]).unwrap();
+/// assert_eq!(key.algorithm(), "SIG-OK");
+/// ```
+///
+/// Attempting to construct a [`SigningKey`] for an invalid algorithm (such as
+/// a name containing `':'`) fails to compile:
+///
+/// ```compile_fail
+/// use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, SigningAlgorithm};
+/// use coz_rs::rand_core::{CryptoRng, Rng};
+/// use coz_rs::SigningKey;
+///
+/// struct DummyHash;
+/// impl HashAlgorithm for DummyHash {
+///     const PARAMS: AlgParams = AlgParams::hash("DHash", GenAlg::Sha2, FamAlg::Sha, 32);
+///     fn hash(_: &[u8]) -> Vec<u8> { vec![0x42u8; 32] }
+/// }
+///
+/// struct BadNameSig;
+/// impl SigningAlgorithm for BadNameSig {
+///     const PARAMS: AlgParams = AlgParams::signing(
+///         "BAD:NAME",
+///         GenAlg::Custom("TEST"),
+///         FamAlg::Custom("TEST"),
+///         None,
+///         "DHash",
+///         32,
+///         32,
+///         32,
+///         64,
+///     );
+///     type Hash = DummyHash;
+///     fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
+///         Ok((vec![1u8; 32], vec![2u8; 32]))
+///     }
+///     fn derive_public(_prv: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![2u8; 32]) }
+///     fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> coz_rs::Result<Vec<u8>> {
+///         Ok(vec![3u8; 64])
+///     }
+///     fn verify(_: &[u8], _: &[u8], _: &[u8]) -> bool { false }
+/// }
+///
+/// let _ = SigningKey::<BadNameSig>::from_bytes([1u8; 32]);
+/// ```
 pub struct SigningKey<A: SigningAlgorithm> {
     prv_bytes: Zeroizing<Vec<u8>>,
     verifying_key: VerifyingKey<A>,
@@ -1447,15 +1561,20 @@ impl<A: SigningAlgorithm> fmt::Debug for SigningKey<A> {
 }
 
 impl<A: SigningAlgorithm> SigningKey<A> {
+    /// Compile-time invariant check enforced by every constructor.
+    const VALID_PARAMS: () = crate::alg::assert_valid_sig_params(A::PARAMS, A::Hash::PARAMS);
+
     /// Generate a new random signing key using the OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn generate() -> Result<Self> {
+        let () = Self::VALID_PARAMS;
         let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         Self::generate_with_rng(&mut rng)
     }
 
     /// Generate a new random signing key using a custom [`CryptoRng`].
     pub fn generate_with_rng<R: Rng + CryptoRng>(rng: &mut R) -> Result<Self> {
+        let () = Self::VALID_PARAMS;
         let (prv, pub_bytes) = A::generate(rng)?;
         let prv_bytes = Zeroizing::new(prv);
         let verifying_key = VerifyingKey::<A>::from_bytes(pub_bytes)?;
@@ -1469,6 +1588,7 @@ impl<A: SigningAlgorithm> SigningKey<A> {
     /// Reconstruct a [`SigningKey`] from raw private key bytes, deriving and
     /// validating the public key and thumbprint.
     pub fn from_bytes(prv_bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        let () = Self::VALID_PARAMS;
         let prv_bytes = Zeroizing::new(prv_bytes.into());
         A::check_private(&prv_bytes)?;
         let pub_bytes = A::derive_public(&prv_bytes)?;
@@ -1623,6 +1743,12 @@ impl<A: SigningAlgorithm> SigningKey<A> {
         }
         let compacted = pay.to_json_bytes()?;
         let cad = <A::Hash as HashAlgorithm>::hash(&compacted);
+        if cad.is_empty() {
+            return Err(Error::UnknownAlg(format!(
+                "hash `{}` produced an empty digest",
+                A::Hash::PARAMS.name
+            )));
+        }
         let sig =
             A::sign_with_pub_and_rng(&self.prv_bytes, &self.verifying_key.pub_bytes, &cad, rng)?;
         let sig_b64 = NonEmptyB64::new(sig)?;
@@ -1718,6 +1844,143 @@ mod thumbprint_serde_tests {
         let tmb: Thumbprint = serde_json::from_str(r#""AA""#).unwrap();
         assert_eq!(tmb.as_bytes(), &[0]);
         assert_eq!(serde_json::to_string(&tmb).unwrap(), r#""AA""#);
+    }
+
+    struct TestRng(u64);
+    impl rand_core::TryRng for TestRng {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
+            self.0 = self.0.wrapping_add(1);
+            Ok(self.0 as u32)
+        }
+        fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
+            self.0 = self.0.wrapping_add(1);
+            Ok(self.0)
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Self::Error> {
+            for b in dst {
+                self.0 = self.0.wrapping_add(1);
+                *b = self.0 as u8;
+            }
+            Ok(())
+        }
+    }
+    impl rand_core::TryCryptoRng for TestRng {}
+
+    /// Hash returning non-empty digest for thumbprint input (`"pub"`), but empty
+    /// digest for payload (`cad`) or `czd` input depending on `EMPTY_ON_CZD`.
+    struct EmptyDigestHash<const EMPTY_ON_CZD: bool>;
+    impl<const EMPTY_ON_CZD: bool> HashAlgorithm for EmptyDigestHash<EMPTY_ON_CZD> {
+        const PARAMS: crate::alg::AlgParams = crate::alg::AlgParams::hash(
+            "EMPTY-HSH",
+            crate::alg::GenAlg::Custom("TEST"),
+            crate::alg::FamAlg::Custom("TEST"),
+            4,
+        );
+
+        fn hash(data: &[u8]) -> Vec<u8> {
+            let is_tmb = data.windows(5).any(|w| w == br#""pub""#);
+            let is_czd = data.windows(5).any(|w| w == br#""cad""#);
+            if is_tmb {
+                return vec![0x11, 0x22, 0x33, 0x44];
+            }
+            if EMPTY_ON_CZD {
+                if is_czd {
+                    return Vec::new();
+                }
+                return vec![0xaa, 0xbb, 0xcc, 0xdd];
+            }
+            Vec::new()
+        }
+    }
+
+    struct EmptyDigestSig<const EMPTY_ON_CZD: bool>;
+    impl<const EMPTY_ON_CZD: bool> SigningAlgorithm for EmptyDigestSig<EMPTY_ON_CZD> {
+        const PARAMS: crate::alg::AlgParams = crate::alg::AlgParams::signing(
+            "EMPTY-SIG",
+            crate::alg::GenAlg::Custom("TEST"),
+            crate::alg::FamAlg::Custom("TEST"),
+            None,
+            "EMPTY-HSH",
+            4,
+            4,
+            4,
+            4,
+        );
+        type Hash = EmptyDigestHash<EMPTY_ON_CZD>;
+
+        fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+            Ok((vec![1; 4], vec![2; 4]))
+        }
+        fn derive_public(_prv: &[u8]) -> Result<Vec<u8>> {
+            Ok(vec![2; 4])
+        }
+        fn sign_with_rng<R: Rng + CryptoRng>(
+            _prv: &[u8],
+            _cad: &[u8],
+            _rng: &mut R,
+        ) -> Result<Vec<u8>> {
+            Ok(vec![3; 4])
+        }
+        fn verify(_pub_key: &[u8], _cad: &[u8], _sig: &[u8]) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn empty_digest_guards_return_unknown_alg() {
+        use crate::ErrorCode;
+
+        let mut rng = TestRng(7);
+
+        // 1. Empty `cad` rejected by SigningKey, VerifyingKey, and wire Key.
+        let sk = SigningKey::<EmptyDigestSig<false>>::from_bytes([1u8; 4]).unwrap();
+        let vk = sk.verifying_key();
+        let mut pay = Pay::new();
+        pay.alg = Some("EMPTY-SIG".into());
+        pay.msg = Some("hi".into());
+
+        assert_eq!(
+            sk.sign_pay_raw_with_rng(&pay, &mut rng)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+
+        let coz = Coz {
+            pay: Some(pay.to_json_bytes().unwrap()),
+            sig: Some(NonEmptyB64::new(vec![3; 4]).unwrap()),
+            ..Coz::default()
+        };
+        assert_eq!(vk.verify_coz(&coz).unwrap_err().code(), ErrorCode::UnknownAlg);
+
+        let mut reg = Registry::new();
+        reg.register_hash::<EmptyDigestHash<false>>().unwrap();
+        reg.register_sig::<EmptyDigestSig<false>>().unwrap();
+        let wire_key = sk.to_wire_key();
+        assert_eq!(
+            wire_key
+                .sign_pay_raw_with_rng(&pay, &reg, &mut rng)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
+        assert_eq!(
+            wire_key.verify_coz(&coz, &reg).unwrap_err().code(),
+            ErrorCode::UnknownAlg
+        );
+
+        // 2. Empty `czd` rejected by VerifyingKey::verify_coz_with_max_rvk.
+        let sk2 = SigningKey::<EmptyDigestSig<true>>::from_bytes([1u8; 4]).unwrap();
+        let mut coz_with_czd = sk2.sign_pay_raw_with_rng(&pay, &mut rng).unwrap();
+        coz_with_czd.czd = Some(NonEmptyB64::new(vec![0x99; 4]).unwrap());
+        assert_eq!(
+            sk2.verifying_key()
+                .verify_coz(&coz_with_czd)
+                .unwrap_err()
+                .code(),
+            ErrorCode::UnknownAlg
+        );
     }
 }
 

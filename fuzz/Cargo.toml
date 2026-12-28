@@ -28,3 +28,24 @@ doc   = false
 name  = "fuzz_timestamp"
 path  = "fuzz_targets/fuzz_timestamp.rs"
 test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "fuzz_unmarshal"
+path  = "fuzz_targets/fuzz_unmarshal.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "fuzz_verify"
+path  = "fuzz_targets/fuzz_verify.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "fuzz_sign_verify"
+path  = "fuzz_targets/fuzz_sign_verify.rs"
+test  = false

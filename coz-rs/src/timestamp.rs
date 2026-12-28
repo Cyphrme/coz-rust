@@ -9,6 +9,7 @@
 //! `null`, strings, and out-of-range values with [`ErrorCode::Timestamp`].
 
 use alloc::format;
+use alloc::string::String;
 use core::fmt;
 use core::str::FromStr;
 
@@ -99,13 +100,14 @@ impl Timestamp {
         self.0 > 0
     }
 
-    /// Convert this timestamp into a [`std::time::SystemTime`].
+    /// Convert this timestamp into a [`std::time::SystemTime`], returning
+    /// `None` if the platform's `SystemTime` range cannot represent it.
     #[cfg(feature = "std")]
     #[must_use]
-    pub fn to_system_time(self) -> std::time::SystemTime {
+    pub fn to_system_time(self) -> Option<std::time::SystemTime> {
         use std::time::{Duration, UNIX_EPOCH};
 
-        UNIX_EPOCH + Duration::from_secs(self.0)
+        UNIX_EPOCH.checked_add(Duration::from_secs(self.0))
     }
 
     /// Parse a strict canonical JSON integer token into a [`Timestamp`].
@@ -215,11 +217,13 @@ impl<'de> Deserialize<'de> for Timestamp {
     ///
     /// Note that `serde_json` dispatches `-0` via `visit_i64` or `visit_f64`,
     /// `1.0` and `1e2` via `visit_f64`, and `null` via `visit_unit`. Accepting
-    /// only `visit_u64` rejects all non-canonical forms cleanly.
+    /// only `visit_u64` (plus `visit_map` for `serde_json`'s
+    /// `arbitrary_precision` number wrapper) rejects all non-canonical forms
+    /// cleanly.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         struct TimestampVisitor;
 
-        impl de::Visitor<'_> for TimestampVisitor {
+        impl<'de> de::Visitor<'de> for TimestampVisitor {
             type Value = Timestamp;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -231,6 +235,31 @@ impl<'de> Deserialize<'de> for Timestamp {
 
             fn visit_u64<E: de::Error>(self, v: u64) -> core::result::Result<Self::Value, E> {
                 Timestamp::from_u64(v).map_err(E::custom)
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> core::result::Result<Self::Value, A::Error> {
+                const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(de::Error::custom(
+                        "expected a canonical non-negative integer",
+                    ));
+                };
+                if key != NUMBER_TOKEN {
+                    return Err(de::Error::custom(
+                        "expected a canonical non-negative integer",
+                    ));
+                }
+                let raw = map.next_value::<String>()?;
+                if map.next_key::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(
+                        "expected a canonical non-negative integer",
+                    ));
+                }
+                Timestamp::parse_json_bytes(raw.as_bytes()).map_err(de::Error::custom)
             }
         }
 
@@ -343,11 +372,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn arbitrary_precision_map_representation() {
+        // Simulates `serde_json`'s `arbitrary_precision` number encoding.
+        let ok_zero: Timestamp =
+            serde_json::from_str(r#"{"$serde_json::private::Number":"0"}"#).unwrap();
+        assert_eq!(ok_zero, Timestamp::ZERO);
+
+        let ok_max: Timestamp =
+            serde_json::from_str(r#"{"$serde_json::private::Number":"9007199254740991"}"#).unwrap();
+        assert_eq!(ok_max, Timestamp::MAX);
+
+        for bad in [
+            r#"{"$serde_json::private::Number":"-0"}"#,
+            r#"{"$serde_json::private::Number":"1.0"}"#,
+            r#"{"$serde_json::private::Number":"1e2"}"#,
+            r#"{"$serde_json::private::Number":"01"}"#,
+            r#"{"$serde_json::private::Number":"9007199254740992"}"#,
+            r#"{"$serde_json::private::Number":"1","extra":2}"#,
+            r#"{"other":"1"}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Timestamp>(bad).is_err(),
+                "must reject {bad}"
+            );
+        }
+    }
+
     #[cfg(feature = "std")]
     #[test]
-    fn now_is_positive_and_valid() {
+    fn now_and_to_system_time() {
+        use std::time::UNIX_EPOCH;
+
         let now = Timestamp::now().unwrap();
         assert!(now.as_u64() > 1_600_000_000);
         assert!(now.is_revoke());
+        assert_eq!(Timestamp::ZERO.to_system_time(), Some(UNIX_EPOCH));
+        assert!(now.to_system_time().is_some());
+        // Never panics even at MAX (returns Some or None depending on platform).
+        let _ = Timestamp::MAX.to_system_time();
     }
 }

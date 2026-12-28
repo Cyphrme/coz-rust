@@ -252,6 +252,7 @@ pub fn hash_sha256(input: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "sha2")]
     use crate::alg::ES256;
 
     #[test]
@@ -291,6 +292,7 @@ mod tests {
         assert_eq!(result, br#"{"a":1,"b":2}"#);
     }
 
+    #[cfg(feature = "sha2")]
     #[test]
     fn canonical_hash_es256() {
         let json = br#"{"msg":"test","alg":"ES256"}"#;
@@ -306,6 +308,7 @@ mod tests {
         assert!(!b64.contains('='));
     }
 
+    #[cfg(feature = "sha2")]
     #[test]
     fn czd_compute() {
         let cad = Cad::from_bytes(vec![0; 32]);

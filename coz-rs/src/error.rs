@@ -214,7 +214,7 @@ pub enum Error {
     #[error("algorithm mismatch: key uses {key_alg}, payload specifies {pay_alg}")]
     AlgorithmMismatch {
         /// Algorithm from the key or parameter.
-        key_alg: &'static str,
+        key_alg: String,
         /// Algorithm from the payload or conflicting field.
         pay_alg: String,
     },
@@ -383,7 +383,7 @@ mod tests {
         );
         assert_eq!(
             Error::AlgorithmMismatch {
-                key_alg: "ES256",
+                key_alg: String::from("ES256"),
                 pay_alg: String::from("ES384"),
             }
             .code(),

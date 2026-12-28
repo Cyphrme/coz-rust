@@ -230,6 +230,12 @@ impl Serialize for B64 {
 }
 
 impl<'de> Deserialize<'de> for B64 {
+    /// Deserializes a canonical `b64ut` JSON string via `serde`.
+    ///
+    /// Note that `serde` JSON deserializers unescape string escapes such as
+    /// `\u0041` before visiting `&str`. Wire-level Coz parsing should call
+    /// [`B64::decode_json_bytes`] on raw JSON tokens to forbid non-canonical
+    /// escaped encodings.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         struct B64Visitor;
 
@@ -396,6 +402,12 @@ impl Serialize for NonEmptyB64 {
 }
 
 impl<'de> Deserialize<'de> for NonEmptyB64 {
+    /// Deserializes a non-empty canonical `b64ut` JSON string via `serde`.
+    ///
+    /// Note that `serde` JSON deserializers unescape string escapes such as
+    /// `\u0041` before visiting `&str`. Wire-level Coz parsing should call
+    /// [`NonEmptyB64::decode_json_bytes`] on raw JSON tokens to forbid
+    /// non-canonical escaped encodings.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         struct NonEmptyB64Visitor;
 

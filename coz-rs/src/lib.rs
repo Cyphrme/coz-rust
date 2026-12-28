@@ -109,6 +109,8 @@ pub use alg::{
 pub use algs::bls12_381::{BLS_DST, Bls12_381};
 #[cfg(feature = "ecdsa")]
 pub use algs::ecdsa::{ES256, ES384, ES512};
+#[cfg(feature = "ed448")]
+pub use algs::ed448::{Ed448, Ed448ph};
 #[cfg(feature = "ed25519")]
 pub use algs::ed25519::{Ed25519, Ed25519ph};
 #[cfg(feature = "es256k")]

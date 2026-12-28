@@ -1106,6 +1106,12 @@ impl Registry {
             let _ = reg.register_sig::<crate::algs::ed25519::Ed25519ph>();
         }
 
+        #[cfg(feature = "ed448")]
+        {
+            let _ = reg.register_sig::<crate::algs::ed448::Ed448>();
+            let _ = reg.register_sig::<crate::algs::ed448::Ed448ph>();
+        }
+
         #[cfg(feature = "bls12-381")]
         {
             let _ = reg.register_sig::<crate::algs::bls12_381::Bls12_381>();
@@ -2658,6 +2664,9 @@ mod tests {
         }
         if cfg!(feature = "ed25519") {
             expected_sigs.extend(["Ed25519", "Ed25519ph"]);
+        }
+        if cfg!(feature = "ed448") {
+            expected_sigs.extend(["Ed448", "Ed448ph"]);
         }
         if cfg!(feature = "bls12-381") {
             expected_sigs.push("BLS12-381");

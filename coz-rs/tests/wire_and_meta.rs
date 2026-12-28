@@ -931,7 +931,8 @@ fn pay_custom_fields_preserve_order_and_update_cleanly() {
     let mut built = PayBuilder::new()
         .alg("ES256")
         .field("x", serde_json::json!({"a": 1}))
-        .build();
+        .build()
+        .unwrap();
     assert!(built.has_custom("x"));
     assert_eq!(built.custom_field("x"), Some(br#"{"a":1}"#.as_slice()));
     built.set_custom_raw("x", b"99".to_vec()).unwrap();

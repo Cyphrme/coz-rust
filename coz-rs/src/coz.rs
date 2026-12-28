@@ -751,6 +751,7 @@ impl Coz {
 #[must_use = "builders do nothing unless you call .build() or .sign()"]
 pub struct PayBuilder {
     pay: Pay,
+    err: Option<Error>,
 }
 
 impl PayBuilder {
@@ -802,14 +803,36 @@ impl PayBuilder {
     }
 
     /// Set a custom field.
+    ///
+    /// Any validation error (such as excessive JSON nesting depth) is recorded
+    /// and returned by [`PayBuilder::build`], [`PayBuilder::sign`], or
+    /// [`PayBuilder::sign_with_rng`].
     pub fn field(mut self, key: impl Into<String>, value: Value) -> Self {
-        let _ = self.pay.set_custom_value(key, &value);
+        if self.err.is_none() {
+            if let Err(err) = self.pay.set_custom_value(key, &value) {
+                self.err = Some(err);
+            }
+        }
         self
     }
 
-    /// Build the payload.
-    pub fn build(self) -> Pay {
-        self.pay
+    /// Set a custom field from any [`Serialize`] value, returning any
+    /// validation error immediately.
+    pub fn try_field<T: Serialize>(mut self, key: impl Into<String>, value: &T) -> Result<Self> {
+        if let Some(err) = self.err.take() {
+            return Err(err);
+        }
+        self.pay.set_custom_value(key, value)?;
+        Ok(self)
+    }
+
+    /// Build the payload, surfacing any custom-field validation error recorded
+    /// by [`PayBuilder::field`].
+    pub fn build(self) -> Result<Pay> {
+        if let Some(err) = self.err {
+            return Err(err);
+        }
+        Ok(self.pay)
     }
 
     /// Build and sign the payload with `key` using `rng`, populating `alg` and
@@ -819,6 +842,9 @@ impl PayBuilder {
         key: &SigningKey<A>,
         rng: &mut R,
     ) -> Result<Coz> {
+        if let Some(err) = self.err {
+            return Err(err);
+        }
         self.pay.alg = Some(String::from(A::PARAMS.name));
         self.pay.tmb = Some(key.thumbprint().clone());
         key.sign_pay_raw_with_rng(&self.pay, rng)
@@ -828,6 +854,9 @@ impl PayBuilder {
     /// `alg` and `tmb` from `key`.
     #[cfg(feature = "std")]
     pub fn sign<A: SigningAlgorithm>(mut self, key: &SigningKey<A>) -> Result<Coz> {
+        if let Some(err) = self.err {
+            return Err(err);
+        }
         self.pay.alg = Some(String::from(A::PARAMS.name));
         self.pay.tmb = Some(key.thumbprint().clone());
         key.sign_pay_raw(&self.pay)
@@ -848,7 +877,8 @@ mod tests {
         let pay = PayBuilder::new()
             .msg("Hello, Coz!")
             .typ("example/hello")
-            .build();
+            .build()
+            .unwrap();
 
         assert_eq!(pay.msg, Some("Hello, Coz!".to_string()));
         assert_eq!(pay.typ, Some("example/hello".to_string()));
@@ -856,7 +886,7 @@ mod tests {
 
     #[test]
     fn pay_serialize() {
-        let pay = PayBuilder::new().msg("test").alg("ES256").build();
+        let pay = PayBuilder::new().msg("test").alg("ES256").build().unwrap();
 
         let json = serde_json::to_string(&pay).unwrap();
         assert!(json.contains("\"msg\":\"test\""));
@@ -868,10 +898,41 @@ mod tests {
         let pay = PayBuilder::new()
             .msg("test")
             .field("custom", Value::String("value".to_string()))
-            .build();
+            .build()
+            .unwrap();
 
         let json = serde_json::to_string(&pay).unwrap();
         assert!(json.contains("\"custom\":\"value\""));
+    }
+
+    #[test]
+    fn pay_builder_field_surfaces_validation_errors() {
+        // Nesting beyond MAX_JSON_DEPTH (128) must NOT be silently dropped.
+        let mut deep = Value::Null;
+        for _ in 0..140 {
+            deep = Value::Array(alloc::vec![deep]);
+        }
+
+        let err = PayBuilder::new()
+            .msg("hello")
+            .field("deep", deep.clone())
+            .build()
+            .unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::Json);
+
+        let key = SigningKey::<ES256>::generate().unwrap();
+        let sign_err = PayBuilder::new()
+            .msg("hello")
+            .field("deep", deep.clone())
+            .sign(&key)
+            .unwrap_err();
+        assert_eq!(sign_err.code(), crate::ErrorCode::Json);
+
+        let try_err = PayBuilder::new()
+            .msg("hello")
+            .try_field("deep", &deep)
+            .unwrap_err();
+        assert_eq!(try_err.code(), crate::ErrorCode::Json);
     }
 
     #[test]
@@ -984,17 +1045,17 @@ mod tests {
 
     #[test]
     fn timestamp_boundary_values() {
-        let pay_zero = PayBuilder::new().now(0).build();
+        let pay_zero = PayBuilder::new().now(0).build().unwrap();
         assert_eq!(pay_zero.now, Some(0));
 
-        let pay_one = PayBuilder::new().now(1).build();
+        let pay_one = PayBuilder::new().now(1).build().unwrap();
         assert_eq!(pay_one.now, Some(1));
 
         let max_safe = 9_007_199_254_740_991_i64;
-        let pay_max = PayBuilder::new().now(max_safe).build();
+        let pay_max = PayBuilder::new().now(max_safe).build().unwrap();
         assert_eq!(pay_max.now, Some(max_safe));
 
-        let pay_neg = PayBuilder::new().now(-1).build();
+        let pay_neg = PayBuilder::new().now(-1).build().unwrap();
         assert_eq!(pay_neg.now, Some(-1));
     }
 }

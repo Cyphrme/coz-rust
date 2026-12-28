@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use coz_rs::{B64, ErrorCode, MAX_SAFE_TIMESTAMP, NonEmptyB64, Timestamp, b64};
 use proptest::prelude::*;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 const ERRORS_JSON: &str = include_str!("fixtures/errors.json");
 const VECTORS_JSON: &str = include_str!("fixtures/vectors.json");
@@ -44,7 +44,7 @@ struct ErrorEntry {
 
 #[derive(Debug, Deserialize)]
 struct VectorsFixture {
-    keys: BTreeMap<String, Value>,
+    keys: BTreeMap<String, Box<RawValue>>,
     cases: Vec<VectorCase>,
 }
 
@@ -76,20 +76,32 @@ struct CaseOutcome {
 }
 
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
-fn key_alg<'a>(case: &VectorCase, keys: &'a BTreeMap<String, Value>) -> Option<&'a str> {
-    keys.get(&case.key)
-        .and_then(|v| v.get("alg"))
-        .and_then(Value::as_str)
+#[derive(Deserialize)]
+struct KeyAlgHeader {
+    #[serde(default)]
+    alg: Option<String>,
 }
 
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
-fn is_deferred_case(case: &VectorCase, keys: &BTreeMap<String, Value>) -> bool {
-    key_alg(case, keys).is_some_and(|alg| DEFERRED_ALGS.contains(&alg))
+fn key_alg(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -> Option<String> {
+    let raw = keys.get(&case.key)?;
+    serde_json::from_str::<KeyAlgHeader>(raw.get())
+        .ok()
+        .and_then(|h| h.alg)
 }
 
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
-fn is_pending_layer2_case(case: &VectorCase, keys: &BTreeMap<String, Value>) -> bool {
-    key_alg(case, keys).is_some_and(|alg| PENDING_LAYER2_ALGS.contains(&alg))
+fn is_deferred_case(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -> bool {
+    key_alg(case, keys)
+        .as_deref()
+        .is_some_and(|alg| DEFERRED_ALGS.contains(&alg))
+}
+
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
+fn is_pending_layer2_case(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -> bool {
+    key_alg(case, keys)
+        .as_deref()
+        .is_some_and(|alg| PENDING_LAYER2_ALGS.contains(&alg))
 }
 
 /// Execute a single conformance vector case against `coz-rs`, mirroring
@@ -97,7 +109,7 @@ fn is_pending_layer2_case(case: &VectorCase, keys: &BTreeMap<String, Value>) -> 
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
 fn run_case(
     case: &VectorCase,
-    keys: &BTreeMap<String, Value>,
+    keys: &BTreeMap<String, Box<RawValue>>,
     reg: &coz_rs::Registry,
 ) -> CaseOutcome {
     let raw = if !case.coz_b64ut.is_empty() {
@@ -142,11 +154,10 @@ fn run_case(
         };
     }
 
-    let key_json = keys
+    let raw_key = keys
         .get(&case.key)
         .expect("verify case key must exist in fixture");
-    let key_bytes = serde_json::to_vec(key_json).expect("fixture key must serialize");
-    let key = match coz_rs::Key::from_json_bytes(&key_bytes, reg) {
+    let key = match coz_rs::Key::from_json_bytes(raw_key.get().as_bytes(), reg) {
         Ok(k) => k,
         Err(e) => {
             return CaseOutcome {

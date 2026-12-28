@@ -21,6 +21,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use zeroize::Zeroizing;
 
 use crate::alg::{Registry, SigningAlgorithm};
 use crate::b64::NonEmptyB64;
@@ -537,18 +538,18 @@ impl Coz {
     /// - `key`: `null` -> `Type`, non-object -> `NotObject`, object ->
     ///   parsed and validated via [`Key::from_json_bytes`] against `registry`
     pub fn from_json_bytes(input: &[u8], registry: &Registry) -> Result<Self> {
-        let members = raw::members(input)?;
+        let members = raw::zeroizing_members(input)?;
         let mut coz = Self::default();
         let mut pay_not_object = false;
 
-        for m in members {
+        for m in members.as_slice() {
             match m.name.as_str() {
                 "pay" => {
                     if m.value.first() != Some(&b'{') {
                         pay_not_object = true;
                     } else {
                         let raw_slice = input
-                            .get(m.raw_range)
+                            .get(m.raw_range.clone())
                             .ok_or_else(|| Error::Canonicalization("invalid pay range".into()))?;
                         coz.pay = Some(raw_slice.to_vec());
                     }
@@ -625,7 +626,7 @@ impl Coz {
             out.extend_from_slice(&compacted);
         }
         if let Some(ref key) = self.key {
-            let key_bytes = key.to_json_bytes()?;
+            let key_bytes = Zeroizing::new(key.to_json_bytes()?);
             write_key(&mut out, "key");
             out.extend_from_slice(&key_bytes);
         }

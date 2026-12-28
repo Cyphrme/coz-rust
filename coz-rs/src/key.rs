@@ -23,7 +23,7 @@ use rand_core::{CryptoRng, Rng};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::alg::{
     DynCryptoRng, DynHashAlg, DynSigAlg, DynSymAlg, HashAlgorithm, MIN_SYM_PRV_SIZE, Registry,
@@ -421,10 +421,10 @@ impl Key {
     ///   `tmb` and derives `pub` from `prv` when applicable)
     /// - When `key.alg` is absent, performs type/format checks only
     pub fn from_json_bytes(input: &[u8], registry: &Registry) -> Result<Self> {
-        let members = raw::members(input)?;
+        let members = raw::zeroizing_members(input)?;
         let mut key = Self::default();
 
-        for mut m in members {
+        for m in members.as_slice() {
             match m.name.as_str() {
                 "alg" => {
                     let s =
@@ -435,10 +435,8 @@ impl Key {
                     key.alg = Some(s);
                 },
                 "prv" => {
-                    let decoded = NonEmptyB64::decode_json_bytes(&m.value)
-                        .map_err(|e| with_pointer("/prv", e));
-                    m.value.zeroize();
-                    let ne = decoded?;
+                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/prv", e))?;
                     key.prv = Some(Zeroizing::new(ne.into_bytes()));
                 },
                 "now" => {
@@ -498,7 +496,7 @@ impl Key {
     /// struct order (`alg`, `prv`, `now`, `tag`, `rvk`, `tmb`, `typ`, `pub`),
     /// without HTML-escaping `<`, `>`, or `&`.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut out = Zeroizing::new(Vec::new());
         out.push(b'{');
         let mut first = true;
 
@@ -554,7 +552,7 @@ impl Key {
         }
 
         out.push(b'}');
-        Ok(out)
+        Ok(core::mem::take(&mut *out))
     }
 
     /// Return `true` if this key is marked as revoked (`rvk` in `1..=2^53 - 1`).

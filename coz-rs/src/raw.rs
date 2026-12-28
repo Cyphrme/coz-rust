@@ -16,6 +16,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::error::{Error, Result};
 
 /// Maximum JSON nesting depth accepted by the scanner (matches `serde_json`).
@@ -32,6 +34,27 @@ pub(crate) struct Member {
     pub value: Vec<u8>,
     /// Byte range of the raw (uncompacted) value in the original input slice.
     pub raw_range: Range<usize>,
+}
+
+/// RAII guard that zeroizes every [`Member::value`] buffer on drop.
+///
+/// Used when scanning JSON objects that may contain private key material
+/// (`Key` and `Coz` envelopes) so early `?` returns and trailing-data errors
+/// never leave unzeroized copies of `"prv"` on the heap.
+pub(crate) struct ZeroizingMembers(Vec<Member>);
+
+impl ZeroizingMembers {
+    pub(crate) fn as_slice(&self) -> &[Member] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingMembers {
+    fn drop(&mut self) {
+        for m in &mut self.0 {
+            m.value.zeroize();
+        }
+    }
 }
 
 /// Validate a single JSON value of any kind for strict Coz 1.0 JSON rules:
@@ -112,12 +135,12 @@ pub(crate) fn members(input: &[u8]) -> Result<Vec<Member>> {
     match sc.peek() {
         None => Err(bad("unexpected end of JSON input")),
         Some(b'{') => {
-            let members = sc.object(1)?;
+            let mut members = ZeroizingMembers(sc.object(1)?);
             sc.ws();
             if sc.i != input.len() {
                 return Err(bad("invalid data after top-level value"));
             }
-            Ok(members)
+            Ok(core::mem::take(&mut members.0))
         },
         Some(_) => {
             let mut discard = Vec::new();
@@ -129,6 +152,12 @@ pub(crate) fn members(input: &[u8]) -> Result<Vec<Member>> {
             Err(Error::NotObject("must be an object".into()))
         },
     }
+}
+
+/// Same as [`members`], returning a [`ZeroizingMembers`] guard that wipes all
+/// member value buffers on drop (including early `?` error returns).
+pub(crate) fn zeroizing_members(input: &[u8]) -> Result<ZeroizingMembers> {
+    members(input).map(ZeroizingMembers)
 }
 
 /// Decode a single JSON string token into a Rust `String`.
@@ -504,12 +533,12 @@ impl<'a> Scanner<'a> {
             return Err(bad("maximum JSON nesting depth exceeded"));
         }
         self.expect(b'{')?;
-        let mut out = Vec::new();
+        let mut out = ZeroizingMembers(Vec::new());
         let mut seen = BTreeSet::new();
         self.ws();
         if self.peek() == Some(b'}') {
             self.i += 1;
-            return Ok(out);
+            return Ok(core::mem::take(&mut out.0));
         }
         loop {
             self.ws();
@@ -523,13 +552,13 @@ impl<'a> Scanner<'a> {
             self.expect(b':')?;
             self.ws();
             let raw_start = self.i;
-            let mut value = Vec::new();
+            let mut value = Zeroizing::new(Vec::new());
             self.value(&mut value, depth + 1)?;
             let raw_end = self.i;
-            out.push(Member {
+            out.0.push(Member {
                 name,
                 key,
-                value,
+                value: core::mem::take(&mut *value),
                 raw_range: raw_start..raw_end,
             });
             self.ws();
@@ -537,7 +566,7 @@ impl<'a> Scanner<'a> {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
                     self.i += 1;
-                    return Ok(out);
+                    return Ok(core::mem::take(&mut out.0));
                 },
                 _ => return Err(bad("expected `,` or `}`")),
             }

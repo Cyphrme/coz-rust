@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 #[cfg(any(feature = "sha2", feature = "sha3"))]
 use digest::Digest;
 #[cfg(all(feature = "symmetric", any(feature = "sha3", feature = "blake3")))]
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(all(
     feature = "symmetric",
@@ -113,7 +113,7 @@ fn rfc2104_hmac<H: HashAlgorithm, const BLOCK_SIZE: usize>(
 ) -> Result<Vec<u8>> {
     let mut k_block = [0u8; BLOCK_SIZE];
     if key.len() > BLOCK_SIZE {
-        let hashed = H::hash(key);
+        let hashed = Zeroizing::new(H::hash(key));
         let copy_len = hashed.len().min(BLOCK_SIZE);
         k_block[..copy_len].copy_from_slice(&hashed[..copy_len]);
     } else {
@@ -135,7 +135,7 @@ fn rfc2104_hmac<H: HashAlgorithm, const BLOCK_SIZE: usize>(
             s.finalize_box()
         },
         None => {
-            let mut buf = Vec::with_capacity(BLOCK_SIZE + data.len());
+            let mut buf = Zeroizing::new(Vec::with_capacity(BLOCK_SIZE + data.len()));
             buf.extend_from_slice(&ipad);
             buf.extend_from_slice(data);
             H::hash(&buf)
@@ -150,7 +150,7 @@ fn rfc2104_hmac<H: HashAlgorithm, const BLOCK_SIZE: usize>(
             s.finalize_box()
         },
         None => {
-            let mut buf = Vec::with_capacity(BLOCK_SIZE + inner.len());
+            let mut buf = Zeroizing::new(Vec::with_capacity(BLOCK_SIZE + inner.len()));
             buf.extend_from_slice(&opad);
             buf.extend_from_slice(&inner);
             H::hash(&buf)

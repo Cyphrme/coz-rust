@@ -948,6 +948,18 @@ impl Registry {
             reg.register_builtin_hash::<crate::algs::hash::Blake3>();
         }
 
+        #[cfg(feature = "ecdsa")]
+        {
+            let _ = reg.register_sig::<crate::algs::ecdsa::ES256>();
+            let _ = reg.register_sig::<crate::algs::ecdsa::ES384>();
+            let _ = reg.register_sig::<crate::algs::ecdsa::ES512>();
+        }
+
+        #[cfg(feature = "ed25519")]
+        {
+            let _ = reg.register_sig::<crate::algs::ed25519::Ed25519>();
+        }
+
         reg
     }
 

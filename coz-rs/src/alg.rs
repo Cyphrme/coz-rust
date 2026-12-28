@@ -2232,16 +2232,16 @@ mod tests {
             ErrorCode::UnknownAlg
         );
         // Reserved names, bad b64 sizes, non-zero pub, empty/Unknown genus/family rejected.
-        for res in [
-            reg.register_hash::<BadReservedHash>(),
-            reg.register_hash::<BadColonHash>(),
-            reg.register_hash::<BadUnknownHash>(),
-            reg.register_hash::<BadB64Hash>(),
-            reg.register_hash::<BadNonZeroPubHash>(),
-            reg.register_hash::<BadEmptyGenusHash>(),
-            reg.register_hash::<BadUnknownFamilyHash>(),
+        for err in [
+            reg.register_hash::<BadReservedHash>().unwrap_err(),
+            reg.register_hash::<BadColonHash>().unwrap_err(),
+            reg.register_hash::<BadUnknownHash>().unwrap_err(),
+            reg.register_hash::<BadB64Hash>().unwrap_err(),
+            reg.register_hash::<BadNonZeroPubHash>().unwrap_err(),
+            reg.register_hash::<BadEmptyGenusHash>().unwrap_err(),
+            reg.register_hash::<BadUnknownFamilyHash>().unwrap_err(),
         ] {
-            assert_eq!(res.unwrap_err().code(), ErrorCode::UnknownAlg);
+            assert_eq!(err.code(), ErrorCode::UnknownAlg);
         }
 
         // Register an HMAC-capable hash and a non-HMAC hash.

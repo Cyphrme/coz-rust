@@ -94,3 +94,19 @@ all-features = true
 
 [dev-dependencies]
 proptest = "1"
+
+[[test]]
+name              = "curve_vectors"
+required-features = ["std", "ecdsa", "ed25519"]
+
+[[test]]
+name              = "ed25519_consensus"
+required-features = ["ed25519"]
+
+[[test]]
+name              = "key_validation"
+required-features = ["std", "ecdsa", "ed25519"]
+
+[[test]]
+name              = "readme"
+required-features = ["std", "ecdsa", "ed25519"]

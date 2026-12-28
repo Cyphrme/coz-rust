@@ -5,13 +5,15 @@ use std::sync::OnceLock;
 use coz_rs::{Coz, Error, ErrorCode, Key, Registry};
 use libfuzzer_sys::fuzz_target;
 
-const SIGNING_ALGS: [&str; 8] = [
+const SIGNING_ALGS: [&str; 10] = [
     "ES256",
     "ES384",
     "ES512",
     "ES256k",
     "Ed25519",
     "Ed25519ph",
+    "Ed448",
+    "Ed448ph",
     "BLS12-381",
     "MLDSA65-Ed25519",
 ];

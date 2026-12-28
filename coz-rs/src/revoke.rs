@@ -1,74 +1,57 @@
-//! Key revocation support.
+//! Coz 1.0 key revocation constants and helpers.
 //!
-//! Coz keys can be self-revoked by signing a payload containing the `rvk` field.
-//! Revoke payloads are limited to [`RVK_MAX_SIZE`] bytes (default 2048) to
-//! prevent denial-of-service attacks.
+//! Keys are self-revoked by signing a payload containing `rvk` (`1..=2^53 - 1`).
+//! Revoke payloads are bounded by [`RVK_MAX_SIZE`] (`2048` bytes by default) to
+//! prevent denial-of-service attacks. Classical keys whose `pub` is at most
+//! [`REVOKE_PUB_MAX`] (`132` bytes, matching `ES512`) embed `"pub"` in `pay`;
+//! larger post-quantum keys omit `"pub"` from `pay` and attach a public-only
+//! [`Key`](crate::Key) in `coz.key` via [`Key::revoke_with_key`](crate::Key::revoke_with_key)
+//! or [`SigningKey::revoke_with_key`].
 
-use alloc::format;
-#[cfg(feature = "std")]
-use alloc::string::ToString;
-use alloc::vec::Vec;
-#[cfg(feature = "std")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use rand_core::{CryptoRng, Rng};
 
-use crate::alg::Algorithm;
-use crate::coz::{Coz, Pay, PayBuilder};
+use crate::alg::SigningAlgorithm;
+use crate::coz::{Coz, DEFAULT_MAX_RVK_SIZE, Pay};
 use crate::error::{Error, Result};
 use crate::key::SigningKey;
-use crate::raw::MAX_SAFE_INTEGER;
+use crate::timestamp::{MAX_SAFE_TIMESTAMP, Timestamp};
 
-/// Maximum allowed payload size for revoke messages (default 2048 bytes).
+/// Maximum allowed payload size in bytes for revoke messages (default `2048`).
 ///
-/// This limit prevents denial-of-service attacks via oversized revoke payloads.
-/// Set to 0 to disable the limit.
-pub const RVK_MAX_SIZE: usize = 2048;
+/// Mirrors [`DEFAULT_MAX_RVK_SIZE`] (`MaxRvkSize` in `Cyphrme/Coz`).
+pub const RVK_MAX_SIZE: usize = DEFAULT_MAX_RVK_SIZE;
 
-/// Create a revoke payload for the given signing key.
+/// Maximum public key size in bytes embedded directly inside a revoke `pay`
+/// (`132` bytes — `ES512`'s public key size, the largest classical key).
 ///
-/// This creates a self-revocation message that can be signed and published
-/// to mark the key as revoked.
-///
-/// # Arguments
-///
-/// * `key` - The signing key to revoke
-/// * `now` - Optional Unix timestamp. If `None`, uses current time.
-///
-/// # Returns
-///
-/// A signed [`Coz`] message containing the revocation.
-pub fn revoke<A>(key: &SigningKey<A>, now: Option<i64>) -> Result<Coz<A>>
-where
-    A: Algorithm + crate::key::ops::KeyOps,
-{
-    let timestamp = match now {
-        Some(t) => t,
-        #[cfg(feature = "std")]
-        None => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| Error::InvalidTimestamp(e.to_string()))?
-            .as_secs() as i64,
-        #[cfg(not(feature = "std"))]
-        None => {
-            return Err(Error::InvalidTimestamp(
-                "current time requires the `std` feature".into(),
-            ));
-        },
+/// Keys with larger public keys (such as `MLDSA65-Ed25519`) omit `"pub"` from
+/// `pay` and instead carry the public-only key in `coz.key`.
+pub const REVOKE_PUB_MAX: usize = 132;
+
+/// Self-revoke `key` at optional timestamp `now` (defaults to current UTC time
+/// when `None`, requiring the `std` feature), returning a signed revoke [`Coz`]
+/// and marking `key` as revoked atomically on success.
+#[cfg(feature = "std")]
+pub fn revoke<A: SigningAlgorithm>(key: &mut SigningKey<A>, now: Option<i64>) -> Result<Coz> {
+    let ts = match now {
+        Some(t) => Timestamp::new(t)?,
+        None => Timestamp::now()?,
     };
-
-    // Validate timestamp
-    if timestamp <= 0 || timestamp > MAX_SAFE_INTEGER {
-        return Err(Error::InvalidTimestamp(format!(
-            "rvk must be between 1 and {MAX_SAFE_INTEGER}"
-        )));
-    }
-
-    PayBuilder::new().now(timestamp).rvk(timestamp).sign(key)
+    let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+    key.revoke_with_rng(ts, &mut rng)
 }
 
-/// Validate that a revoke payload does not exceed the size limit.
-///
-/// Returns an error if the payload is a revoke message and exceeds
-/// [`RVK_MAX_SIZE`] bytes.
+/// `#![no_std]` self-revocation helper using an explicit `now` timestamp and
+/// [`CryptoRng`].
+pub fn revoke_with_rng<A: SigningAlgorithm, R: Rng + CryptoRng>(
+    key: &mut SigningKey<A>,
+    now: Timestamp,
+    rng: &mut R,
+) -> Result<Coz> {
+    key.revoke_with_rng(now, rng)
+}
+
+/// Validate that a revoke payload does not exceed [`RVK_MAX_SIZE`] bytes.
 pub fn validate_revoke_size(pay: &Pay, size: usize) -> Result<()> {
     if pay.is_revoke() && RVK_MAX_SIZE > 0 && size > RVK_MAX_SIZE {
         return Err(Error::RevokeTooLarge {
@@ -79,157 +62,86 @@ pub fn validate_revoke_size(pay: &Pay, size: usize) -> Result<()> {
     Ok(())
 }
 
-/// Check if a timestamp represents a valid revocation.
-///
-/// A valid revocation timestamp is positive and <= 2^53 - 1.
-pub fn is_valid_rvk(rvk: i64) -> bool {
-    rvk > 0 && rvk <= MAX_SAFE_INTEGER
-}
-
-/// Create a revocation message with runtime algorithm dispatch.
-///
-/// This is useful for CLI tools that parse key JSON at runtime.
-///
-/// # Arguments
-///
-/// * `alg` - Algorithm name (e.g., "ES256", "Ed25519")
-/// * `prv_bytes` - Private key bytes
-/// * `tmb` - Key thumbprint string (for inclusion in pay)
-/// * `now` - Optional Unix timestamp. If `None`, uses current time.
-///
-/// # Returns
-///
-/// A tuple of (pay_json, signature_bytes) on success.
-pub fn revoke_json(
-    alg: &str,
-    prv_bytes: &[u8],
-    tmb: &str,
-    now: Option<i64>,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    match alg {
-        #[cfg(feature = "ecdsa")]
-        "ES256" => revoke_with_alg::<crate::alg::ES256>(prv_bytes, tmb, now),
-        #[cfg(feature = "ecdsa")]
-        "ES384" => revoke_with_alg::<crate::alg::ES384>(prv_bytes, tmb, now),
-        #[cfg(feature = "ecdsa")]
-        "ES512" => revoke_with_alg::<crate::alg::ES512>(prv_bytes, tmb, now),
-        #[cfg(feature = "ed25519")]
-        "Ed25519" => revoke_with_alg::<crate::alg::Ed25519>(prv_bytes, tmb, now),
-        _ => {
-            let _ = (prv_bytes, tmb, now);
-            None
-        },
-    }
-}
-
-#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
-fn revoke_with_alg<A>(prv_bytes: &[u8], tmb: &str, now: Option<i64>) -> Option<(Vec<u8>, Vec<u8>)>
-where
-    A: Algorithm + crate::key::ops::KeyOps,
-{
-    let sk = crate::key::signing_key_from_bytes::<A>(prv_bytes)?;
-
-    let timestamp = match now {
-        Some(t) => t,
-        #[cfg(feature = "std")]
-        None => SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64,
-        #[cfg(not(feature = "std"))]
-        None => return None,
-    };
-
-    if timestamp <= 0 || timestamp > MAX_SAFE_INTEGER {
-        return None;
-    }
-
-    // Build pay JSON with alg, now, rvk, tmb
-    let pay_json = serde_json::json!({
-        "alg": A::NAME,
-        "now": timestamp,
-        "rvk": timestamp,
-        "tmb": tmb
-    });
-    let pay_bytes = serde_json::to_vec(&pay_json).ok()?;
-
-    // Compute cad and sign
-    let cad = crate::canon::canonical_hash::<A>(&pay_bytes, None).ok()?;
-    let sig = sk.sign(cad.as_bytes());
-
-    Some((pay_bytes, sig))
+/// Check if an integer timestamp represents an active revocation
+/// (`1..=MAX_SAFE_TIMESTAMP`).
+#[must_use]
+pub const fn is_valid_rvk(rvk: i64) -> bool {
+    rvk > 0 && (rvk as u64) <= MAX_SAFE_TIMESTAMP
 }
 
 #[cfg(all(test, feature = "std", feature = "ecdsa"))]
 mod tests {
     use super::*;
-    use crate::alg::ES256;
+    use crate::ErrorCode;
+    use crate::algs::ecdsa::ES256;
 
     #[test]
-    fn revoke_creates_valid_coz() {
-        let key = SigningKey::<ES256>::generate();
-        let coz = revoke(&key, Some(1623132000)).unwrap();
+    fn revoke_creates_valid_coz_and_marks_key_revoked() {
+        let mut key = SigningKey::<ES256>::generate().unwrap();
+        let coz = revoke(&mut key, Some(1_623_132_000)).unwrap();
 
-        assert!(coz.verify(key.verifying_key()));
-        assert_eq!(coz.pay.now, Some(1623132000));
-        assert!(coz.pay.is_revoke());
+        assert!(key.is_revoked());
+        assert_eq!(key.rvk(), Some(Timestamp::new(1_623_132_000).unwrap()));
+        assert!(key.verifying_key().verify_coz(&coz).unwrap());
+
+        let pay = Pay::from_json_bytes(coz.pay.as_deref().unwrap()).unwrap();
+        assert_eq!(pay.now, Some(1_623_132_000));
+        assert_eq!(pay.rvk, Some(1_623_132_000));
+        assert!(pay.is_revoke());
+        assert!(pay.has_custom("pub"));
     }
 
     #[test]
     fn revoke_with_current_time() {
-        let key = SigningKey::<ES256>::generate();
-        let coz = revoke(&key, None).unwrap();
+        let mut key = SigningKey::<ES256>::generate().unwrap();
+        let coz = revoke(&mut key, None).unwrap();
 
-        assert!(coz.verify(key.verifying_key()));
-        assert!(coz.pay.now.unwrap() > 0);
-        assert!(coz.pay.is_revoke());
+        assert!(key.verifying_key().verify_coz(&coz).unwrap());
+        let pay = Pay::from_json_bytes(coz.pay.as_deref().unwrap()).unwrap();
+        assert!(pay.now.unwrap() > 0);
+        assert!(pay.is_revoke());
     }
 
     #[test]
-    fn revoke_invalid_timestamp() {
-        let key = SigningKey::<ES256>::generate();
+    fn revoke_invalid_timestamp_leaves_key_active() {
+        let mut key = SigningKey::<ES256>::generate().unwrap();
 
-        // Zero is invalid
-        let result = revoke(&key, Some(0));
-        assert!(result.is_err());
-
-        // Negative is invalid
-        let result = revoke(&key, Some(-1));
-        assert!(result.is_err());
+        assert_eq!(
+            revoke(&mut key, Some(0)).unwrap_err().code(),
+            ErrorCode::Timestamp
+        );
+        assert_eq!(
+            revoke(&mut key, Some(-1)).unwrap_err().code(),
+            ErrorCode::Timestamp
+        );
+        assert!(!key.is_revoked());
     }
 
     #[test]
-    fn validate_revoke_size_ok() {
+    fn validate_revoke_size_bounds() {
         let mut pay = Pay::new();
-        pay.rvk = Some(1623132000);
-
-        // Under limit is ok
+        pay.rvk = Some(1_623_132_000);
         assert!(validate_revoke_size(&pay, 100).is_ok());
         assert!(validate_revoke_size(&pay, RVK_MAX_SIZE).is_ok());
-    }
+        assert_eq!(
+            validate_revoke_size(&pay, RVK_MAX_SIZE + 1)
+                .unwrap_err()
+                .code(),
+            ErrorCode::RevokeSize
+        );
 
-    #[test]
-    fn validate_revoke_size_exceeds() {
-        let mut pay = Pay::new();
-        pay.rvk = Some(1623132000);
-
-        // Over limit is error
-        let result = validate_revoke_size(&pay, RVK_MAX_SIZE + 1);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn validate_non_revoke_size_ok() {
-        let pay = Pay::new();
-
-        // Non-revoke can be any size
-        assert!(validate_revoke_size(&pay, 10000).is_ok());
+        let non_rvk = Pay::new();
+        assert!(validate_revoke_size(&non_rvk, 10_000).is_ok());
     }
 
     #[test]
     fn is_valid_rvk_values() {
+        let max_safe = MAX_SAFE_TIMESTAMP as i64;
         assert!(!is_valid_rvk(0));
         assert!(!is_valid_rvk(-1));
         assert!(is_valid_rvk(1));
-        assert!(is_valid_rvk(1623132000));
-        assert!(is_valid_rvk(MAX_SAFE_INTEGER));
-        assert!(!is_valid_rvk(MAX_SAFE_INTEGER + 1));
+        assert!(is_valid_rvk(1_623_132_000));
+        assert!(is_valid_rvk(max_safe));
+        assert!(!is_valid_rvk(max_safe + 1));
     }
 }

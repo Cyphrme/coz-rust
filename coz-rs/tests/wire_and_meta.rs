@@ -1,4 +1,4 @@
-//! Coz 1.0 wire JSON, `Pay`, `WireCoz`, `Meta`, and field-validation tests.
+//! Coz 1.0 wire JSON, `Pay`, `Coz`, `Meta`, and field-validation tests.
 //!
 //! Covers:
 //! - Every cell of `Coz/docs/field_validation.md` with exact [`ErrorCode`]
@@ -12,7 +12,7 @@
 
 use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, Registry, SigAlg, SigningAlgorithm};
 use coz_rs::canon::{canon, canonical, check_json_value, check_unique_members};
-use coz_rs::coz::{DEFAULT_MAX_RVK_SIZE, Pay, PayBuilder, WireCoz};
+use coz_rs::coz::{Coz, DEFAULT_MAX_RVK_SIZE, Pay, PayBuilder};
 use coz_rs::{ErrorCode, NonEmptyB64, b64};
 use proptest::prelude::*;
 use serde::Deserialize;
@@ -192,11 +192,11 @@ fn field_validation_matrix_coz_top_level() {
 
     // Row: coz
     // empty -> ok
-    assert_eq!(WireCoz::from_json_bytes(b"{}").unwrap(), WireCoz::default());
+    assert_eq!(Coz::from_json_bytes(b"{}", &reg).unwrap(), Coz::default());
     // wrong type -> NOT_OBJECT
     for bad in [b"[]".as_slice(), b"1", b"\"x\"", b"true", b"false"] {
         assert_eq!(
-            WireCoz::from_json_bytes(bad).unwrap_err().code(),
+            Coz::from_json_bytes(bad, &reg).unwrap_err().code(),
             ErrorCode::NotObject,
             "coz wrong type: {:?}",
             String::from_utf8_lossy(bad)
@@ -204,21 +204,21 @@ fn field_validation_matrix_coz_top_level() {
     }
     // null -> NOT_OBJECT
     assert_eq!(
-        WireCoz::from_json_bytes(b"null").unwrap_err().code(),
+        Coz::from_json_bytes(b"null", &reg).unwrap_err().code(),
         ErrorCode::NotObject
     );
     assert_eq!(
-        WireCoz::from_json_bytes(b" null ").unwrap_err().code(),
+        Coz::from_json_bytes(b" null ", &reg).unwrap_err().code(),
         ErrorCode::NotObject
     );
 
     // Row: pay
     // empty -> ok on wire
-    let c = WireCoz::from_json_bytes(b"{\"pay\":{}}").unwrap();
+    let c = Coz::from_json_bytes(b"{\"pay\":{}}", &reg).unwrap();
     assert_eq!(c.pay.as_deref(), Some(b"{}".as_slice()));
     // missing -> MISSING_PAY on meta
     let no_pay =
-        WireCoz::from_json_bytes(format!(r#"{{"sig":"{VALID_SIG}"}}"#).as_bytes()).unwrap();
+        Coz::from_json_bytes(format!(r#"{{"sig":"{VALID_SIG}"}}"#).as_bytes(), &reg).unwrap();
     assert_eq!(no_pay.meta(&reg).unwrap_err().code(), ErrorCode::MissingPay);
     // wrong type -> NOT_OBJECT
     for bad in [
@@ -228,14 +228,16 @@ fn field_validation_matrix_coz_top_level() {
         r#"{"pay":true}"#,
     ] {
         assert_eq!(
-            WireCoz::from_json_bytes(bad.as_bytes()).unwrap_err().code(),
+            Coz::from_json_bytes(bad.as_bytes(), &reg)
+                .unwrap_err()
+                .code(),
             ErrorCode::NotObject,
             "pay wrong type: {bad}"
         );
     }
     // null -> NOT_OBJECT
     assert_eq!(
-        WireCoz::from_json_bytes(br#"{"pay":null}"#)
+        Coz::from_json_bytes(br#"{"pay":null}"#, &reg)
             .unwrap_err()
             .code(),
         ErrorCode::NotObject
@@ -243,10 +245,10 @@ fn field_validation_matrix_coz_top_level() {
 
     // Row: key
     // empty -> ok
-    let c = WireCoz::from_json_bytes(br#"{"pay":{"alg":"ES256"},"key":{}}"#).unwrap();
-    assert_eq!(c.key.as_deref(), Some(b"{}".as_slice()));
+    let c = Coz::from_json_bytes(br#"{"pay":{"alg":"ES256"},"key":{}}"#, &reg).unwrap();
+    assert_eq!(c.key, Some(coz_rs::Key::default()));
     // missing -> ok
-    let c = WireCoz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#).unwrap();
+    let c = Coz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#, &reg).unwrap();
     assert!(c.key.is_none());
     // wrong type -> NOT_OBJECT
     for bad in [
@@ -256,14 +258,16 @@ fn field_validation_matrix_coz_top_level() {
         r#"{"pay":{},"key":true}"#,
     ] {
         assert_eq!(
-            WireCoz::from_json_bytes(bad.as_bytes()).unwrap_err().code(),
+            Coz::from_json_bytes(bad.as_bytes(), &reg)
+                .unwrap_err()
+                .code(),
             ErrorCode::NotObject,
             "key wrong type: {bad}"
         );
     }
     // null -> TYPE
     assert_eq!(
-        WireCoz::from_json_bytes(br#"{"pay":{},"key":null}"#)
+        Coz::from_json_bytes(br#"{"pay":{},"key":null}"#, &reg)
             .unwrap_err()
             .code(),
         ErrorCode::Type
@@ -271,11 +275,11 @@ fn field_validation_matrix_coz_top_level() {
 
     // Row: can
     // empty -> ok
-    let c = WireCoz::from_json_bytes(br#"{"pay":{},"can":[]}"#).unwrap();
+    let c = Coz::from_json_bytes(br#"{"pay":{},"can":[]}"#, &reg).unwrap();
     assert_eq!(c.can, Some(vec![]));
     // missing -> ok
     assert!(
-        WireCoz::from_json_bytes(br#"{"pay":{}}"#)
+        Coz::from_json_bytes(br#"{"pay":{}}"#, &reg)
             .unwrap()
             .can
             .is_none()
@@ -290,14 +294,16 @@ fn field_validation_matrix_coz_top_level() {
         r#"{"pay":{},"can":["a",null]}"#,
     ] {
         assert_eq!(
-            WireCoz::from_json_bytes(bad.as_bytes()).unwrap_err().code(),
+            Coz::from_json_bytes(bad.as_bytes(), &reg)
+                .unwrap_err()
+                .code(),
             ErrorCode::Type,
             "can wrong type: {bad}"
         );
     }
     // null -> TYPE
     assert_eq!(
-        WireCoz::from_json_bytes(br#"{"pay":{},"can":null}"#)
+        Coz::from_json_bytes(br#"{"pay":{},"can":null}"#, &reg)
             .unwrap_err()
             .code(),
         ErrorCode::Type
@@ -308,20 +314,20 @@ fn field_validation_matrix_coz_top_level() {
         // empty -> EMPTY
         let empty = format!(r#"{{"pay":{{}},"{field}":""}}"#);
         assert_eq!(
-            WireCoz::from_json_bytes(empty.as_bytes())
+            Coz::from_json_bytes(empty.as_bytes(), &reg)
                 .unwrap_err()
                 .code(),
             ErrorCode::Empty,
             "{field} empty"
         );
         // missing -> ok (on wire & meta)
-        let missing = WireCoz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#).unwrap();
+        let missing = Coz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#, &reg).unwrap();
         assert!(missing.meta(&reg).is_ok());
         // wrong type & invalid b64ut -> TYPE
         for bad_val in ["5", "true", "[]", "{}", r#""!""#, r#""hOl""#, r#""AA=""#] {
             let s = format!(r#"{{"pay":{{}},"{field}":{bad_val}}}"#);
             assert_eq!(
-                WireCoz::from_json_bytes(s.as_bytes()).unwrap_err().code(),
+                Coz::from_json_bytes(s.as_bytes(), &reg).unwrap_err().code(),
                 ErrorCode::Type,
                 "{field} wrong type: {s}"
             );
@@ -329,7 +335,7 @@ fn field_validation_matrix_coz_top_level() {
         // null -> TYPE
         let null = format!(r#"{{"pay":{{}},"{field}":null}}"#);
         assert_eq!(
-            WireCoz::from_json_bytes(null.as_bytes())
+            Coz::from_json_bytes(null.as_bytes(), &reg)
                 .unwrap_err()
                 .code(),
             ErrorCode::Type,
@@ -464,18 +470,37 @@ fn field_validation_matrix_pay_fields() {
 
 #[test]
 fn field_validation_matrix_embedded_key_fields() {
+    let reg = test_registry();
+
     // key.alg: empty -> EMPTY, missing -> ok, wrong type/null -> TYPE
     assert_eq!(
-        WireCoz::from_json_bytes(br#"{"pay":{},"key":{"alg":""}}"#)
+        Coz::from_json_bytes(br#"{"pay":{},"key":{"alg":""}}"#, &reg)
             .unwrap_err()
             .code(),
         ErrorCode::Empty
     );
-    assert!(WireCoz::from_json_bytes(br#"{"pay":{},"key":{}}"#).is_ok());
+    assert!(Coz::from_json_bytes(br#"{"pay":{},"key":{}}"#, &reg).is_ok());
+    // Embedded key with unknown alg fails at unmarshal time with UNKNOWN_ALG.
+    assert_eq!(
+        Coz::from_json_bytes(
+            format!(r#"{{"pay":{{}},"key":{{"alg":"BOGUS","tmb":"{GOLDEN_TMB}"}}}}"#).as_bytes(),
+            &reg
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::UnknownAlg
+    );
+    // Embedded key with known alg but no pub/tmb/prv fails Consistent with KEY.
+    assert_eq!(
+        Coz::from_json_bytes(br#"{"pay":{},"key":{"alg":"ES256","tag":"<&>"}}"#, &reg)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Key
+    );
     for bad_val in ["5", "true", "[]", "{}", "null"] {
         let s = format!(r#"{{"pay":{{}},"key":{{"alg":{bad_val}}}}}"#);
         assert_eq!(
-            WireCoz::from_json_bytes(s.as_bytes()).unwrap_err().code(),
+            Coz::from_json_bytes(s.as_bytes(), &reg).unwrap_err().code(),
             ErrorCode::Type,
             "key.alg: {s}"
         );
@@ -484,8 +509,11 @@ fn field_validation_matrix_embedded_key_fields() {
     // key.now & key.rvk: empty/wrong type/null -> TIMESTAMP, missing -> ok
     for field in ["now", "rvk"] {
         assert!(
-            WireCoz::from_json_bytes(format!(r#"{{"pay":{{}},"key":{{"{field}":0}}}}"#).as_bytes())
-                .is_ok()
+            Coz::from_json_bytes(
+                format!(r#"{{"pay":{{}},"key":{{"{field}":0}}}}"#).as_bytes(),
+                &reg
+            )
+            .is_ok()
         );
         for bad_val in [
             r#""""#,
@@ -502,7 +530,7 @@ fn field_validation_matrix_embedded_key_fields() {
         ] {
             let s = format!(r#"{{"pay":{{}},"key":{{"{field}":{bad_val}}}}}"#);
             assert_eq!(
-                WireCoz::from_json_bytes(s.as_bytes()).unwrap_err().code(),
+                Coz::from_json_bytes(s.as_bytes(), &reg).unwrap_err().code(),
                 ErrorCode::Timestamp,
                 "key.{field}: {s}"
             );
@@ -513,7 +541,7 @@ fn field_validation_matrix_embedded_key_fields() {
     for field in ["pub", "prv", "tmb"] {
         let empty = format!(r#"{{"pay":{{}},"key":{{"{field}":""}}}}"#);
         assert_eq!(
-            WireCoz::from_json_bytes(empty.as_bytes())
+            Coz::from_json_bytes(empty.as_bytes(), &reg)
                 .unwrap_err()
                 .code(),
             ErrorCode::Empty,
@@ -522,7 +550,7 @@ fn field_validation_matrix_embedded_key_fields() {
         for bad_val in ["5", "true", "[]", "{}", "null", r#""!""#, r#""hOl""#] {
             let s = format!(r#"{{"pay":{{}},"key":{{"{field}":{bad_val}}}}}"#);
             assert_eq!(
-                WireCoz::from_json_bytes(s.as_bytes()).unwrap_err().code(),
+                Coz::from_json_bytes(s.as_bytes(), &reg).unwrap_err().code(),
                 ErrorCode::Type,
                 "key.{field}: {s}"
             );
@@ -533,13 +561,13 @@ fn field_validation_matrix_embedded_key_fields() {
     for field in ["tag", "typ"] {
         let empty = format!(r#"{{"pay":{{}},"key":{{"{field}":""}}}}"#);
         assert!(
-            WireCoz::from_json_bytes(empty.as_bytes()).is_ok(),
+            Coz::from_json_bytes(empty.as_bytes(), &reg).is_ok(),
             "key.{field} empty should be ok"
         );
         for bad_val in ["5", "true", "[]", "{}", "null"] {
             let s = format!(r#"{{"pay":{{}},"key":{{"{field}":{bad_val}}}}}"#);
             assert_eq!(
-                WireCoz::from_json_bytes(s.as_bytes()).unwrap_err().code(),
+                Coz::from_json_bytes(s.as_bytes(), &reg).unwrap_err().code(),
                 ErrorCode::Type,
                 "key.{field}: {s}"
             );
@@ -591,7 +619,7 @@ fn vectors_json_all_meta_cases_pass() {
             case.coz.as_bytes().to_vec()
         };
 
-        let result = WireCoz::from_json_bytes(&raw).and_then(|mut coz| {
+        let result = Coz::from_json_bytes(&raw, &reg).and_then(|mut coz| {
             coz.apply_meta(&reg)?;
             Ok(coz)
         });
@@ -641,7 +669,7 @@ fn vectors_json_all_meta_cases_pass() {
 fn golden_meta_matches_go_digests() {
     let reg = test_registry();
     let golden_coz = format!(r#"{{"pay":{GOLDEN_PAY},"sig":"{GOLDEN_SIG}"}}"#);
-    let mut coz = WireCoz::from_json_bytes(golden_coz.as_bytes()).unwrap();
+    let mut coz = Coz::from_json_bytes(golden_coz.as_bytes(), &reg).unwrap();
     let parsed = coz.apply_meta(&reg).unwrap();
 
     assert_eq!(
@@ -669,8 +697,9 @@ fn meta_with_alg_hash_alg_and_error_cases() {
     let reg = test_registry();
 
     // Contextual pay without `alg`, supplied via alg_override (signing alg & hash alg).
-    let no_alg_coz = WireCoz::from_json_bytes(
+    let no_alg_coz = Coz::from_json_bytes(
         format!(r#"{{"pay":{{"msg":"hi"}},"sig":"{VALID_SIG}"}}"#).as_bytes(),
+        &reg,
     )
     .unwrap();
     assert_eq!(
@@ -688,7 +717,7 @@ fn meta_with_alg_hash_alg_and_error_cases() {
     assert_eq!(m_custom.czd.unwrap().as_bytes().len(), 4);
 
     // Mismatched pay.alg vs alg_override -> ALG_MISMATCH.
-    let with_alg = WireCoz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#).unwrap();
+    let with_alg = Coz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#, &reg).unwrap();
     assert_eq!(
         with_alg
             .meta_with_alg(&reg, Some("ES384"))
@@ -708,19 +737,23 @@ fn meta_with_alg_hash_alg_and_error_cases() {
     );
 
     // apply_meta clears stale `czd` when `sig` is absent and preserves `key` when present.
-    let mut stale = WireCoz::from_json_bytes(
+    let mut stale = Coz::from_json_bytes(
         br#"{"pay":{"alg":"ES256"},"key":{"tag":"keep"},"czd":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+        &reg,
     )
     .unwrap();
     stale.apply_meta(&reg).unwrap();
     assert!(stale.czd.is_none());
-    assert_eq!(stale.key.as_deref(), Some(br#"{"tag":"keep"}"#.as_slice()));
-
-    // Full WireCoz serialization round-trip preserves canonical Coz field order and unescaped HTML.
-    let full_in = format!(
-        r#"{{"pay":{GOLDEN_PAY},"key":{{"alg":"ES256","tag":"<&>"}},"sig":"{GOLDEN_SIG}"}}"#
+    assert_eq!(
+        stale.key.as_ref().and_then(|k| k.tag.as_deref()),
+        Some("keep")
     );
-    let mut full = WireCoz::from_json_bytes(full_in.as_bytes()).unwrap();
+
+    // Full Coz serialization round-trip preserves canonical Coz field order and unescaped HTML.
+    let full_in = format!(
+        r#"{{"pay":{GOLDEN_PAY},"key":{{"alg":"ES256","tag":"<&>","tmb":"{GOLDEN_TMB}"}},"sig":"{GOLDEN_SIG}"}}"#
+    );
+    let mut full = Coz::from_json_bytes(full_in.as_bytes(), &reg).unwrap();
     full.apply_meta(&reg).unwrap();
     let encoded = full.to_json_bytes().unwrap();
     let encoded_str = String::from_utf8(encoded.clone()).unwrap();
@@ -729,12 +762,12 @@ fn meta_with_alg_hash_alg_and_error_cases() {
         canon(&encoded).unwrap(),
         vec!["pay", "key", "can", "cad", "sig", "czd"]
     );
-    let reparsed = WireCoz::from_json_bytes(&encoded).unwrap();
+    let reparsed = Coz::from_json_bytes(&encoded, &reg).unwrap();
     assert_eq!(reparsed, full);
     assert_eq!(reparsed.to_json_bytes().unwrap(), encoded);
 
     // JSON pointer formatting on nested errors (e.g. `/can/1: must be a string`)
-    let err = WireCoz::from_json_bytes(br#"{"pay":{},"can":["a",5]}"#).unwrap_err();
+    let err = Coz::from_json_bytes(br#"{"pay":{},"can":["a",5]}"#, &reg).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Type);
     assert!(
         err.to_string().contains("/can/1: must be a string"),
@@ -753,15 +786,17 @@ fn registry_is_strict_allowlist_for_meta() {
     // `SHA-256` and `ES256` are registered, but `BLS12-381` and `ES256k` are NOT —
     // even though their partner hash is `SHA-256`, `meta` MUST reject them with UNKNOWN_ALG.
     for unreg_alg in ["BLS12-381", "ES256k"] {
-        let coz =
-            WireCoz::from_json_bytes(format!(r#"{{"pay":{{"alg":"{unreg_alg}"}}}}"#).as_bytes())
-                .unwrap();
+        let coz = Coz::from_json_bytes(
+            format!(r#"{{"pay":{{"alg":"{unreg_alg}"}}}}"#).as_bytes(),
+            &reg,
+        )
+        .unwrap();
         assert_eq!(
             coz.meta(&reg).unwrap_err().code(),
             ErrorCode::UnknownAlg,
             "unregistered {unreg_alg} via pay.alg must fail"
         );
-        let no_alg = WireCoz::from_json_bytes(br#"{"pay":{}}"#).unwrap();
+        let no_alg = Coz::from_json_bytes(br#"{"pay":{}}"#, &reg).unwrap();
         assert_eq!(
             no_alg
                 .meta_with_alg(&reg, Some(unreg_alg))
@@ -774,13 +809,13 @@ fn registry_is_strict_allowlist_for_meta() {
 
     // An empty registry rejects even ES256 and SHA-256.
     let empty = Registry::new();
-    let es256 = WireCoz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#).unwrap();
+    let es256 = Coz::from_json_bytes(br#"{"pay":{"alg":"ES256"}}"#, &empty).unwrap();
     assert_eq!(
         es256.meta(&empty).unwrap_err().code(),
         ErrorCode::UnknownAlg
     );
     assert_eq!(
-        WireCoz::from_json_bytes(br#"{"pay":{}}"#)
+        Coz::from_json_bytes(br#"{"pay":{}}"#, &empty)
             .unwrap()
             .meta_with_alg(&empty, Some("SHA-256"))
             .unwrap_err()
@@ -910,18 +945,20 @@ fn pay_extra_and_raw_custom_never_contradict_or_duplicate() {
 
 #[cfg(all(feature = "std", feature = "ecdsa"))]
 #[test]
-fn legacy_coz_sign_preserves_raw_custom_and_can_order() {
-    use coz_rs::{Coz, ES256, SigningKey, canonical_hash};
+fn coz_sign_preserves_raw_custom_and_can_order() {
+    use coz_rs::{ES256, SigningKey, canonical_hash};
 
-    let key = SigningKey::<ES256>::generate();
+    let reg = Registry::standard();
+    let key = SigningKey::<ES256>::generate().unwrap();
     let input =
         br#"{"z":1,"alg":"ES256","n":12345678901234567890,"f":1.0,"e":1e2,"s":"<&>\u0041"}"#;
     let pay = Pay::from_json_bytes(input).unwrap();
     let expected_cad = canonical_hash::<ES256>(input, None).unwrap();
 
-    let signed = Coz::sign(pay, &key).unwrap();
-    assert!(signed.verify(key.verifying_key()));
-    assert_eq!(signed.cad(), &expected_cad);
+    let signed = key.sign_pay_raw(&pay).unwrap();
+    assert!(key.verifying_key().verify_coz(&signed).unwrap());
+    let meta = signed.meta(&reg).unwrap();
+    assert_eq!(meta.cad, expected_cad);
 
     let serialized = serde_json::to_string(&signed).unwrap();
     assert!(serialized.contains(r#""z":1"#));
@@ -1081,7 +1118,7 @@ fn wrapped_coz_rejected_as_missing_pay_and_case_sensitive() {
     let reg = test_registry();
 
     // PR #72: `{"coz":{"pay":...}}` unmarshals with `pay == None` and fails `meta` with MISSING_PAY
-    let wrapped = WireCoz::from_json_bytes(br#"{"coz":{"pay":{"alg":"ES256"}}}"#).unwrap();
+    let wrapped = Coz::from_json_bytes(br#"{"coz":{"pay":{"alg":"ES256"}}}"#, &reg).unwrap();
     assert!(wrapped.pay.is_none());
     assert_eq!(
         wrapped.meta(&reg).unwrap_err().code(),
@@ -1096,7 +1133,7 @@ fn wrapped_coz_rejected_as_missing_pay_and_case_sensitive() {
     );
 
     // Case sensitivity on Coz top-level fields
-    let wrong_case = WireCoz::from_json_bytes(br#"{"Pay":{"alg":"ES256"},"SIG":"AA"}"#).unwrap();
+    let wrong_case = Coz::from_json_bytes(br#"{"Pay":{"alg":"ES256"},"SIG":"AA"}"#, &reg).unwrap();
     assert!(wrong_case.pay.is_none());
     assert!(wrong_case.sig.is_none());
     assert_eq!(
@@ -1111,7 +1148,7 @@ fn wrapped_coz_rejected_as_missing_pay_and_case_sensitive() {
 
     let p2 = Pay::from_json_bytes(br#"{"Alg":"ES256"}"#).unwrap();
     assert_eq!(p2.alg, None);
-    let cz2 = WireCoz::from_json_bytes(br#"{"pay":{"Alg":"ES256"},"sig":"AA"}"#).unwrap();
+    let cz2 = Coz::from_json_bytes(br#"{"pay":{"Alg":"ES256"},"sig":"AA"}"#, &reg).unwrap();
     assert_eq!(cz2.meta(&reg).unwrap_err().code(), ErrorCode::UnknownAlg);
 }
 
@@ -1156,7 +1193,7 @@ fn revoke_size_boundary_exact() {
     let pay_2049_zero = build_pay_of_exact_len(0, 2049);
     assert!(Pay::from_json_bytes(&pay_2049_zero).is_ok());
 
-    // Via WireCoz.meta(): raw pay length (including whitespace inside pay) is enforced
+    // Via Coz.meta(): raw pay length (including whitespace inside pay) is enforced
     let mut padded_pay = Vec::from(br#"{"alg":"ES256","rvk":1,"x":"#.as_slice());
     let spaces = 2049 - padded_pay.len() - 2; // `1}`
     padded_pay.extend(core::iter::repeat_n(b' ', spaces));
@@ -1167,7 +1204,7 @@ fn revoke_size_boundary_exact() {
     coz_bytes.extend_from_slice(&padded_pay);
     coz_bytes.push(b'}');
 
-    let wire = WireCoz::from_json_bytes(&coz_bytes).unwrap();
+    let wire = Coz::from_json_bytes(&coz_bytes, &reg).unwrap();
     assert_eq!(wire.meta(&reg).unwrap_err().code(), ErrorCode::RevokeSize);
 }
 
@@ -1224,9 +1261,9 @@ fn strict_json_rejections_across_all_entry_points() {
             "Pay::from_json_bytes({name})"
         );
         assert_eq!(
-            WireCoz::from_json_bytes(raw).unwrap_err().code(),
+            Coz::from_json_bytes(raw, &reg).unwrap_err().code(),
             want_code,
-            "WireCoz::from_json_bytes({name})"
+            "Coz::from_json_bytes({name})"
         );
         assert_eq!(canon(raw).unwrap_err().code(), want_code, "canon({name})");
         assert_eq!(
@@ -1250,15 +1287,15 @@ fn strict_json_rejections_across_all_entry_points() {
             "check_json_value({name})"
         );
 
-        // Also test via WireCoz with raw `pay` passed directly to `meta()`
-        let wire_manual = WireCoz {
+        // Also test via Coz with raw `pay` passed directly to `meta()`
+        let wire_manual = Coz {
             pay: Some(raw.to_vec()),
-            ..WireCoz::default()
+            ..Coz::default()
         };
         assert_eq!(
             wire_manual.meta(&reg).unwrap_err().code(),
             want_code,
-            "WireCoz::meta({name})"
+            "Coz::meta({name})"
         );
 
         // And wrapped as `{"pay": <raw>}` for all cases except top-level trailing data
@@ -1267,9 +1304,9 @@ fn strict_json_rejections_across_all_entry_points() {
             wrapped.extend_from_slice(raw);
             wrapped.push(b'}');
             assert_eq!(
-                WireCoz::from_json_bytes(&wrapped).unwrap_err().code(),
+                Coz::from_json_bytes(&wrapped, &reg).unwrap_err().code(),
                 want_code,
-                "WireCoz wrapped pay ({name})"
+                "Coz wrapped pay ({name})"
             );
         }
     }
@@ -1389,13 +1426,14 @@ proptest! {
         prop_assert_eq!(pay2.to_json_bytes().unwrap(), mutated);
     }
 
-    /// Random bytes never panic in `WireCoz::from_json_bytes`, `Pay::from_json_bytes`,
+    /// Random bytes never panic in `Coz::from_json_bytes`, `Pay::from_json_bytes`,
     /// `canon`, or `canonical`, and any accepted wire value round-trips stably.
     #[test]
     fn random_bytes_never_panic_and_accepted_values_are_stable(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
-        if let Ok(coz) = WireCoz::from_json_bytes(&bytes) {
+        let reg = test_registry();
+        if let Ok(coz) = Coz::from_json_bytes(&bytes, &reg) {
             let out1 = coz.to_json_bytes().unwrap();
-            let coz2 = WireCoz::from_json_bytes(&out1).unwrap();
+            let coz2 = Coz::from_json_bytes(&out1, &reg).unwrap();
             let out2 = coz2.to_json_bytes().unwrap();
             prop_assert_eq!(out1, out2);
         }

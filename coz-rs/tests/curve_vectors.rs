@@ -1,29 +1,30 @@
-//! Fixed vectors for every algorithm, produced by coz-rs 0.4.1 (p256/p384/
-//! p521 0.13). They pin that the key, thumbprint and signature bytes do not
-//! change across curve-crate upgrades.
+//! Fixed curve-crate equivalence vectors for ES256, ES384, ES512, and Ed25519.
 //!
-//! ES256, ES384 and Ed25519 signing is deterministic (RFC 6979 for ECDSA), so
-//! those signatures are compared byte for byte against 0.4.1 output. coz-rs
-//! 0.4.1 signed ES512 with a random nonce (p521 0.13); 0.5.0 is deterministic.
-//! The 0.4.1 ES512 signature therefore only has to verify, and the
-//! deterministic 0.5.0 signature is pinned separately (`ES512_SIG_0_5_0`).
+//! Under Coz 1.0, ECDSA treats `cad` as the message and hashes it (`H(cad)`)
+//! before ECDSA signing. Passing `MSG` directly to Coz 1.0 ECDSA produces the
+//! exact same `R || S` signature bytes as pre-1.0's `sign_prehash(H(MSG))`,
+//! pinning curve-crate stability across upgrades while verifying Coz 1.0's
+//! `H(cad)` contract.
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use coz_rs::{Alg, ES256, ES384, ES512, Ed25519, sha2::Digest, signing_key_from_bytes};
+use coz_rs::{
+    ES256, ES384, ES512, Ed25519, Key, Registry, SigAlg, SigningAlgorithm, SigningKey,
+    VerifyingKey, sha2::Digest,
+};
 
 const MSG: &[u8] = b"Coz curve-bump equivalence vector";
 
 struct Vector {
-    alg: Alg,
+    alg: SigAlg,
     prv: &'static str,
     pubk: &'static str,
     tmb: &'static str,
-    /// Signature produced by coz-rs 0.4.1.
+    /// Deterministic low-S signature over `H(MSG)` (for ECDSA) / `Sha256(MSG)` (for Ed25519).
     sig: &'static str,
 }
 
 const V_ES256: Vector = Vector {
-    alg: Alg::ES256,
+    alg: SigAlg::Es256,
     prv: "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o",
     pubk: "63LfjZdxZd6ASZUyomhTDNYHd10WDrtYiDL_UYaXZWFHdB4Zq1X-YVIyOGt0Ikt-9freIHgIts0Tcxz1Jz9kAg",
     tmb: "8OGcIkK0qwd0eByQJQDDhcPlBkUvkaUjiD7kDe8245s",
@@ -31,7 +32,7 @@ const V_ES256: Vector = Vector {
 };
 
 const V_ES384: Vector = Vector {
-    alg: Alg::ES384,
+    alg: SigAlg::Es384,
     prv: "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhkgJy41PENK",
     pubk: "nxtrZDfRW1OwBIcl7fqq_dQJTzSu2AEvyNQQDU6xt9iwRYrnYnYX_zbmBLQthE6aWkzbs8eDgv3ujveOwQrK1KYLg1o-_1yQNmAX_Nxtzc-zsEqhAePgc1ryhF6ecKlt",
     tmb: "WHkuz7TmwAG6qjIIs9o4YON0x1QGH5lWqGwkLBEol3-I3ds4aBZXmICbVfAJzP3N",
@@ -39,7 +40,7 @@ const V_ES384: Vector = Vector {
 };
 
 const V_ES512: Vector = Vector {
-    alg: Alg::ES512,
+    alg: SigAlg::Es512,
     prv: "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhkgJy41PENKUVhfZm10e4KJkJeepayzusHI",
     pubk: "AaM27DTkq_bXeNNkWgfGI6UJHRl1Rh3b49dI613uiw1W4vzkVt7IwX4E3R9JOLE6ArCYIFdjxIdpfW79LyrPZDjgAd6XYCjiBM7JT1N-h7R8scF07goW1MmHngFmamXmz9h11TnywXfcRJ4ADsNUyQhW7dNHNIuBB3C2p5LHthbUf9b7",
     tmb: "TCcznp67z2XfTFzRm6fVIGyf_-SX15v_EeyrZfs3FYSjscqaJSKhEtdWjrsqiW3UT8GT3kYTnNOklmjMdG4YEA",
@@ -47,79 +48,99 @@ const V_ES512: Vector = Vector {
 };
 
 const V_ED25519: Vector = Vector {
-    alg: Alg::Ed25519,
+    alg: SigAlg::Ed25519,
     prv: "AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o",
     pubk: "5AMJmM_VrRcjwWn5VqoLnrhhm1mSvWEsKvQo68efjfA",
     tmb: "8l5mcr9hMCDr6dUUoUerCZcfJyXt4bYC0vYheijXs7ldgcFVzlk1cG7XIeAoXxcH-Ef3XIWzDy6wEWRvW2rcWA",
     sig: "stLDTc3-9JcEzfIbbxVfz8oEWYiY5yPhWIvJh53JUNpjvMEK6Iwt1veRdpGS65tvHRpL_zJCgq9wexpatJJFBQ",
 };
 
-/// Deterministic ES512 signature produced by coz-rs 0.5.0 for `V_ES512.prv`.
+/// Deterministic ES512 signature produced by RFC 6979 P-521 over `H(MSG)`.
 const ES512_SIG_0_5_0: &str = "AZVLzUOwW1oikG5zjO7pusSzpXSKZl2M1IoiXP0n3Y8yvQozYCZp_H82LfKkOkcRCgWNIuldDryJXitNTNPpYOQ2AKVTqCnK_aWqSPWLCb9jNKFZg0JcIq3Pqpy1T2hmTVIPIegq_n_8_uyUTUKKXUbxgWA4YlOEKBwNLRrGXsDXJX71";
 
 fn b64(s: &str) -> Vec<u8> {
     Base64UrlUnpadded::decode_vec(s).unwrap()
 }
 
-fn digest_for(alg: Alg) -> Vec<u8> {
+/// Message passed into Coz 1.0 `SigningAlgorithm::sign`/`verify`:
+/// ECDSA hashes its input internally (`H(input)`), so passing `MSG` produces
+/// the signature over `H(MSG)`. Ed25519 signs its input directly.
+fn input_for(alg: SigAlg) -> Vec<u8> {
     match alg {
-        Alg::ES384 => coz_rs::sha2::Sha384::digest(MSG).to_vec(),
-        Alg::ES512 => coz_rs::sha2::Sha512::digest(MSG).to_vec(),
-        Alg::ES256 | Alg::Ed25519 => coz_rs::sha2::Sha256::digest(MSG).to_vec(),
+        SigAlg::Ed25519 => coz_rs::sha2::Sha256::digest(MSG).to_vec(),
+        _ => MSG.to_vec(),
     }
 }
 
-fn sign(alg: Alg, prv: &[u8], msg: &[u8]) -> Vec<u8> {
+fn sign(alg: SigAlg, prv: &[u8], msg: &[u8]) -> Vec<u8> {
     match alg {
-        Alg::ES256 => signing_key_from_bytes::<ES256>(prv).unwrap().sign(msg),
-        Alg::ES384 => signing_key_from_bytes::<ES384>(prv).unwrap().sign(msg),
-        Alg::ES512 => signing_key_from_bytes::<ES512>(prv).unwrap().sign(msg),
-        Alg::Ed25519 => signing_key_from_bytes::<Ed25519>(prv).unwrap().sign(msg),
+        SigAlg::Es256 => SigningKey::<ES256>::from_bytes(prv)
+            .unwrap()
+            .sign(msg)
+            .unwrap(),
+        SigAlg::Es384 => SigningKey::<ES384>::from_bytes(prv)
+            .unwrap()
+            .sign(msg)
+            .unwrap(),
+        SigAlg::Es512 => SigningKey::<ES512>::from_bytes(prv)
+            .unwrap()
+            .sign(msg)
+            .unwrap(),
+        SigAlg::Ed25519 => SigningKey::<Ed25519>::from_bytes(prv)
+            .unwrap()
+            .sign(msg)
+            .unwrap(),
+        other => panic!("unexpected alg {other}"),
     }
 }
 
-fn verify(alg: Alg, prv: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+fn verify(alg: SigAlg, pubk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     match alg {
-        Alg::ES256 => signing_key_from_bytes::<ES256>(prv)
+        SigAlg::Es256 => VerifyingKey::<ES256>::from_bytes(pubk)
             .unwrap()
-            .verifying_key()
             .verify(msg, sig),
-        Alg::ES384 => signing_key_from_bytes::<ES384>(prv)
+        SigAlg::Es384 => VerifyingKey::<ES384>::from_bytes(pubk)
             .unwrap()
-            .verifying_key()
             .verify(msg, sig),
-        Alg::ES512 => signing_key_from_bytes::<ES512>(prv)
+        SigAlg::Es512 => VerifyingKey::<ES512>::from_bytes(pubk)
             .unwrap()
-            .verifying_key()
             .verify(msg, sig),
-        Alg::Ed25519 => signing_key_from_bytes::<Ed25519>(prv)
+        SigAlg::Ed25519 => VerifyingKey::<Ed25519>::from_bytes(pubk)
             .unwrap()
-            .verifying_key()
             .verify(msg, sig),
+        other => panic!("unexpected alg {other}"),
     }
 }
 
 fn check(v: &Vector) {
+    let reg = Registry::standard();
     let alg = v.alg;
     let (prv, pubk, sig) = (b64(v.prv), b64(v.pubk), b64(v.sig));
-    assert_eq!(alg.derive_public_key(&prv).unwrap(), pubk, "{alg:?} pub");
+
     assert_eq!(
-        alg.compute_thumbprint(&pubk).unwrap().to_b64(),
-        v.tmb,
-        "{alg:?} tmb"
+        reg.sig(alg.name()).unwrap().derive_public(&prv).unwrap(),
+        pubk,
+        "{alg} pub"
     );
 
-    let msg = digest_for(alg);
+    let key = Key {
+        alg: Some(alg.name().into()),
+        pub_key: Some(pubk.clone()),
+        ..Key::default()
+    };
+    assert_eq!(key.thumbprint(&reg).unwrap().to_b64(), v.tmb, "{alg} tmb");
+
+    let msg = input_for(alg);
     assert!(
-        verify(alg, &prv, &msg, &sig),
-        "{alg:?} 0.4.1 signature must verify"
+        verify(alg, &pubk, &msg, &sig),
+        "{alg} pinned signature must verify"
     );
     let made = sign(alg, &prv, &msg);
-    if alg == Alg::ES512 {
+    if alg == SigAlg::Es512 {
         assert_eq!(made, b64(ES512_SIG_0_5_0), "ES512 deterministic signature");
         assert_eq!(made, sign(alg, &prv, &msg), "ES512 repeat signing");
     } else {
-        assert_eq!(made, sig, "{alg:?} signature bytes");
+        assert_eq!(made, sig, "{alg} signature bytes");
     }
 }
 
@@ -131,12 +152,12 @@ fn flip(sig: &[u8]) -> Vec<u8> {
 }
 
 fn check_bit_flip(v: &Vector) {
-    let (prv, sig) = (b64(v.prv), b64(v.sig));
-    let msg = digest_for(v.alg);
-    assert!(verify(v.alg, &prv, &msg, &sig), "baseline");
+    let (pubk, sig) = (b64(v.pubk), b64(v.sig));
+    let msg = input_for(v.alg);
+    assert!(verify(v.alg, &pubk, &msg, &sig), "baseline");
     assert!(
-        !verify(v.alg, &prv, &msg, &flip(&sig)),
-        "{:?} flipped bit accepted",
+        !verify(v.alg, &pubk, &msg, &flip(&sig)),
+        "{} flipped bit accepted",
         v.alg
     );
 }
@@ -154,13 +175,13 @@ macro_rules! high_s {
 }
 
 fn check_high_s(v: &Vector, twin: fn(&[u8]) -> Vec<u8>) {
-    let (prv, sig) = (b64(v.prv), b64(v.sig));
-    let msg = digest_for(v.alg);
+    let (pubk, sig) = (b64(v.pubk), b64(v.sig));
+    let msg = input_for(v.alg);
     let high = twin(&sig);
     assert_ne!(high, sig, "twin must differ");
     assert!(
-        !verify(v.alg, &prv, &msg, &high),
-        "{:?} high-S accepted",
+        !verify(v.alg, &pubk, &msg, &high),
+        "{} high-S accepted",
         v.alg
     );
 }
@@ -215,11 +236,12 @@ fn es512_high_s_rejected() {
 /// Coz issue #16 (ECDSA): R or S at 0 or at or above n is rejected.
 #[test]
 fn es256_r_or_s_at_or_above_n_rejected() {
-    use coz_rs::{ES256, SigningKey};
-    let key = SigningKey::<ES256>::generate();
+    let key = SigningKey::<ES256>::generate().unwrap();
     let msg = [7u8; 32];
-    let sig = key.sign(&msg);
+    let sig = key.sign(&msg).unwrap();
     assert!(key.verifying_key().verify(&msg, &sig));
+    assert_eq!(ES256::PARAMS.sig_size, 64);
+
     let n: [u8; 32] = [
         0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63,

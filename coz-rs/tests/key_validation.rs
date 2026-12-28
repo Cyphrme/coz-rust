@@ -1,28 +1,39 @@
 //! A public key is validated where it is built from `(alg, pub)`: the bytes
-//! must be a key of the algorithm (right length, a point on the curve), and
-//! `verify_json` can never succeed under a key the construction refuses.
-//! Per Coz issue #16, Ed25519 low-order and non-canonical points are keys.
+//! must be a key of the algorithm (right length, a valid curve point), and
+//! `Key::verify_coz` can never succeed under a key that `Key::thumbprint`
+//! refuses. Per Coz 1.0 / issue #16 (ZIP-215), Ed25519 low-order and
+//! non-canonical points are valid keys.
 
-use coz_rs::{Alg, compute_thumbprint_for_alg, verify_json};
+use coz_rs::{Coz, ErrorCode, Key, NonEmptyB64, Registry};
 use proptest::prelude::*;
 
 const ALGS: [&str; 4] = ["ES256", "ES384", "ES512", "Ed25519"];
 
 fn generated(alg: &str) -> Vec<u8> {
-    Alg::from_str(alg)
+    let reg = Registry::standard();
+    Key::generate(alg, &reg)
         .expect("a supported algorithm")
-        .generate_keypair()
-        .pub_bytes
+        .pub_key
+        .expect("asymmetric pub")
+}
+
+fn check_tmb(alg: &str, pub_bytes: &[u8]) -> coz_rs::Result<coz_rs::Thumbprint> {
+    let reg = Registry::standard();
+    let key = Key {
+        alg: Some(alg.into()),
+        pub_key: Some(pub_bytes.to_vec()),
+        ..Key::default()
+    };
+    key.thumbprint(&reg)
 }
 
 /// Accepts first, so the refusals cannot pass because every key is refused.
 #[test]
-
 fn a_generated_key_is_accepted_and_its_malformed_variants_are_refused() {
     for alg in ALGS {
         let bytes = generated(alg);
         assert!(
-            compute_thumbprint_for_alg(alg, &bytes).is_some(),
+            check_tmb(alg, &bytes).is_ok(),
             "{alg}: a generated key was refused"
         );
         let mut longer = bytes.clone();
@@ -34,8 +45,9 @@ fn a_generated_key_is_accepted_and_its_malformed_variants_are_refused() {
             bad_keys.push(("all zero", vec![0u8; bytes.len()]));
         }
         for (what, bad) in bad_keys {
-            assert!(
-                compute_thumbprint_for_alg(alg, &bad).is_none(),
+            assert_eq!(
+                check_tmb(alg, &bad).unwrap_err().code(),
+                ErrorCode::Key,
                 "{alg}: a key of {what} was accepted"
             );
         }
@@ -54,7 +66,7 @@ proptest! {
         let mut bytes = generated(alg);
         let i = at.index(bytes.len());
         bytes[i] ^= flip;
-        prop_assert!(compute_thumbprint_for_alg(alg, &bytes).is_none());
+        prop_assert_eq!(check_tmb(alg, &bytes).unwrap_err().code(), ErrorCode::Key);
     }
 }
 
@@ -85,7 +97,7 @@ fn small_order_points() -> Vec<Vec<u8>> {
 fn every_small_order_ed25519_point_is_accepted() {
     for p in small_order_points() {
         assert!(
-            compute_thumbprint_for_alg("Ed25519", &p).is_some(),
+            check_tmb("Ed25519", &p).is_ok(),
             "small-order point {p:02x?} refused"
         );
     }
@@ -97,12 +109,12 @@ fn non_canonical_ed25519_encodings_are_accepted() {
     let mut nc = vec![0xffu8; 32];
     nc[0] = 0xee;
     nc[31] = 0x7f;
-    assert!(compute_thumbprint_for_alg("Ed25519", &nc).is_some());
+    assert!(check_tmb("Ed25519", &nc).is_ok());
     // x-sign bit set on a y whose x is zero.
     let mut neg_id = vec![0u8; 32];
     neg_id[0] = 1;
     neg_id[31] = 0x80;
-    assert!(compute_thumbprint_for_alg("Ed25519", &neg_id).is_some());
+    assert!(check_tmb("Ed25519", &neg_id).is_ok());
 }
 
 /// Bytes that decode to no curve point are not an Ed25519 key. y = 2 has no
@@ -111,30 +123,54 @@ fn non_canonical_ed25519_encodings_are_accepted() {
 fn an_ed25519_encoding_off_the_curve_is_refused() {
     let mut y2 = vec![0u8; 32];
     y2[0] = 2;
-    assert!(compute_thumbprint_for_alg("Ed25519", &y2).is_none());
+    assert_eq!(
+        check_tmb("Ed25519", &y2).unwrap_err().code(),
+        ErrorCode::Key
+    );
 }
 
 /// Coz issue #16 accepts low-order A and R: under the identity key,
 /// R = identity and S = 0 verifies every message.
 #[test]
 fn identity_key_with_identity_r_verifies_per_issue_16() {
+    let reg = Registry::standard();
     let mut sig = vec![0u8; 64];
     sig[0] = 1;
     let mut id = vec![0u8; 32];
     id[0] = 1;
-    let pay = br#"{"alg":"Ed25519","now":1}"#;
-    assert_eq!(verify_json(pay, &sig, "Ed25519", &id), Some(true));
+    let key = Key {
+        alg: Some("Ed25519".into()),
+        pub_key: Some(id),
+        ..Key::default()
+    };
+    let coz = Coz {
+        pay: Some(br#"{"alg":"Ed25519","now":1}"#.to_vec()),
+        sig: Some(NonEmptyB64::new(sig).unwrap()),
+        ..Coz::default()
+    };
+    assert!(key.verify_coz(&coz, &reg).unwrap());
 }
 
 /// Verify cannot succeed for a key construction would refuse.
 #[test]
-fn verify_json_refuses_wrong_length_keys() {
+fn verify_coz_refuses_wrong_length_keys() {
+    let reg = Registry::standard();
     for alg in ALGS {
         let mut bytes = generated(alg);
         bytes.push(0);
-        assert_ne!(
-            verify_json(br#"{"alg":"x"}"#, &[0u8; 96], alg, &bytes),
-            Some(true)
+        let key = Key {
+            alg: Some(alg.into()),
+            pub_key: Some(bytes),
+            ..Key::default()
+        };
+        let coz = Coz {
+            pay: Some(format!(r#"{{"alg":"{alg}"}}"#).into_bytes()),
+            sig: Some(NonEmptyB64::new(vec![0u8; 64]).unwrap()),
+            ..Coz::default()
+        };
+        assert_eq!(
+            key.verify_coz(&coz, &reg).unwrap_err().code(),
+            ErrorCode::Key
         );
     }
 }

@@ -10,9 +10,7 @@
 //! - Object-safe adapters ([`DynCryptoRng`], [`DynHashAlg`], [`DynSigAlg`],
 //!   [`DynSymAlg`]) and the non-global [`Registry`] for runtime dispatch and
 //!   third-party algorithms
-//! - Built-in algorithm enums: [`HashAlg`], [`SigAlg`], [`AnyAlg`], and the
-//!   legacy [`Alg`] selector (retained until `key.rs` and integration tests
-//!   transition to [`SigAlg`])
+//! - Built-in algorithm enums: [`HashAlg`], [`SigAlg`], and [`AnyAlg`]
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -25,11 +23,8 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::str::FromStr;
 
-use digest::Digest;
 use rand_core::{CryptoRng, Rng, TryCryptoRng, TryRng};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-#[cfg(feature = "sha2")]
-use sha2::{Sha256, Sha384, Sha512};
 
 use crate::error::{Error, Result};
 
@@ -1879,193 +1874,6 @@ impl From<HashAlg> for AnyAlg {
 }
 
 // ============================================================================
-// Legacy pre-1.0 Algorithm trait & Alg enum (kept compiling until N1c)
-// ============================================================================
-
-mod private {
-    pub trait Sealed {}
-}
-
-/// Legacy sealed trait for Coz algorithms (superseded by [`SigningAlgorithm`]).
-pub trait Algorithm: private::Sealed + Sized + 'static {
-    /// Algorithm name as it appears in JSON (e.g., "ES256").
-    const NAME: &'static str;
-
-    /// The runtime hash algorithm identifier.
-    const HASH_ALG: HashAlg;
-
-    /// Signature size in bytes.
-    const SIG_SIZE: usize;
-
-    /// Public key size in bytes.
-    const PUB_SIZE: usize;
-
-    /// Private key size in bytes.
-    const PRV_SIZE: usize;
-
-    /// The hashing algorithm used for digests (compile-time type).
-    type Hasher: Digest + Clone;
-}
-
-/// ES256: ECDSA using P-256 and SHA-256.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ES256;
-
-impl private::Sealed for ES256 {}
-
-#[cfg(feature = "sha2")]
-impl Algorithm for ES256 {
-    type Hasher = Sha256;
-
-    const NAME: &'static str = "ES256";
-    const HASH_ALG: HashAlg = HashAlg::Sha256;
-    const PRV_SIZE: usize = 32;
-    const PUB_SIZE: usize = 64;
-    const SIG_SIZE: usize = 64;
-}
-
-/// ES384: ECDSA using P-384 and SHA-384.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ES384;
-
-impl private::Sealed for ES384 {}
-
-#[cfg(feature = "sha2")]
-impl Algorithm for ES384 {
-    type Hasher = Sha384;
-
-    const NAME: &'static str = "ES384";
-    const HASH_ALG: HashAlg = HashAlg::Sha384;
-    const PRV_SIZE: usize = 48;
-    const PUB_SIZE: usize = 96;
-    const SIG_SIZE: usize = 96;
-}
-
-/// ES512: ECDSA using P-521 and SHA-512.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ES512;
-
-impl private::Sealed for ES512 {}
-
-#[cfg(feature = "sha2")]
-impl Algorithm for ES512 {
-    type Hasher = Sha512;
-
-    const NAME: &'static str = "ES512";
-    const HASH_ALG: HashAlg = HashAlg::Sha512;
-    const PRV_SIZE: usize = 66;
-    const PUB_SIZE: usize = 132;
-    const SIG_SIZE: usize = 132;
-}
-
-/// Ed25519: EdDSA using Curve25519.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ed25519;
-
-impl private::Sealed for Ed25519 {}
-
-#[cfg(feature = "sha2")]
-impl Algorithm for Ed25519 {
-    type Hasher = Sha512;
-
-    const NAME: &'static str = "Ed25519";
-    const HASH_ALG: HashAlg = HashAlg::Sha512;
-    const PRV_SIZE: usize = 32;
-    const PUB_SIZE: usize = 32;
-    const SIG_SIZE: usize = 64;
-}
-
-/// Legacy runtime signing algorithm selector (retained for pre-1.0 callers
-/// until unified with [`SigAlg`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Alg {
-    /// ES256: ECDSA using P-256 and SHA-256.
-    ES256,
-    /// ES384: ECDSA using P-384 and SHA-384.
-    ES384,
-    /// ES512: ECDSA using P-521 and SHA-512.
-    ES512,
-    /// Ed25519: EdDSA using Curve25519.
-    Ed25519,
-}
-
-impl Alg {
-    /// Parse algorithm name from string.
-    #[must_use]
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "ES256" => Some(Self::ES256),
-            "ES384" => Some(Self::ES384),
-            "ES512" => Some(Self::ES512),
-            "Ed25519" => Some(Self::Ed25519),
-            _ => None,
-        }
-    }
-
-    /// Get the algorithm name as a static string.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::ES256 => "ES256",
-            Self::ES384 => "ES384",
-            Self::ES512 => "ES512",
-            Self::Ed25519 => "Ed25519",
-        }
-    }
-
-    /// Get the public key size in bytes.
-    #[must_use]
-    pub const fn pub_size(self) -> usize {
-        match self {
-            Self::ES256 => 64,
-            Self::ES384 => 96,
-            Self::ES512 => 132,
-            Self::Ed25519 => 32,
-        }
-    }
-
-    /// Get the private key size in bytes.
-    #[must_use]
-    pub const fn prv_size(self) -> usize {
-        match self {
-            Self::ES256 => 32,
-            Self::ES384 => 48,
-            Self::ES512 => 66,
-            Self::Ed25519 => 32,
-        }
-    }
-
-    /// Get the hash algorithm used by this signing algorithm.
-    #[must_use]
-    pub const fn hash_alg(self) -> HashAlg {
-        match self {
-            Self::ES256 => HashAlg::Sha256,
-            Self::ES384 => HashAlg::Sha384,
-            Self::ES512 => HashAlg::Sha512,
-            Self::Ed25519 => HashAlg::Sha512,
-        }
-    }
-
-    /// Convert to [`SigAlg`].
-    #[must_use]
-    pub const fn to_sig_alg(self) -> SigAlg {
-        match self {
-            Self::ES256 => SigAlg::Es256,
-            Self::ES384 => SigAlg::Es384,
-            Self::ES512 => SigAlg::Es512,
-            Self::Ed25519 => SigAlg::Ed25519,
-        }
-    }
-}
-
-impl fmt::Display for Alg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
@@ -2598,44 +2406,26 @@ mod tests {
         assert!(!sym.verify(&sprv, b"cad", &[0u8; 1]));
     }
 
-    #[cfg(feature = "sha2")]
     #[test]
-    fn algorithm_names() {
-        assert_eq!(ES256::NAME, "ES256");
-        assert_eq!(ES384::NAME, "ES384");
-        assert_eq!(ES512::NAME, "ES512");
-        assert_eq!(Ed25519::NAME, "Ed25519");
-    }
+    fn builtin_signing_sizes() {
+        assert_eq!(SigAlg::Es256.name(), "ES256");
+        assert_eq!(SigAlg::Es256.sig_size(), 64);
+        assert_eq!(SigAlg::Es256.pub_size(), 64);
+        assert_eq!(SigAlg::Es256.prv_size(), 32);
 
-    #[cfg(feature = "sha2")]
-    #[test]
-    fn es256_sizes() {
-        assert_eq!(ES256::SIG_SIZE, 64);
-        assert_eq!(ES256::PUB_SIZE, 64);
-        assert_eq!(ES256::PRV_SIZE, 32);
-    }
+        assert_eq!(SigAlg::Es384.name(), "ES384");
+        assert_eq!(SigAlg::Es384.sig_size(), 96);
+        assert_eq!(SigAlg::Es384.pub_size(), 96);
+        assert_eq!(SigAlg::Es384.prv_size(), 48);
 
-    #[cfg(feature = "sha2")]
-    #[test]
-    fn es384_sizes() {
-        assert_eq!(ES384::SIG_SIZE, 96);
-        assert_eq!(ES384::PUB_SIZE, 96);
-        assert_eq!(ES384::PRV_SIZE, 48);
-    }
+        assert_eq!(SigAlg::Es512.name(), "ES512");
+        assert_eq!(SigAlg::Es512.sig_size(), 132);
+        assert_eq!(SigAlg::Es512.pub_size(), 132);
+        assert_eq!(SigAlg::Es512.prv_size(), 66);
 
-    #[cfg(feature = "sha2")]
-    #[test]
-    fn es512_sizes() {
-        assert_eq!(ES512::SIG_SIZE, 132);
-        assert_eq!(ES512::PUB_SIZE, 132);
-        assert_eq!(ES512::PRV_SIZE, 66);
-    }
-
-    #[cfg(feature = "sha2")]
-    #[test]
-    fn ed25519_sizes() {
-        assert_eq!(Ed25519::SIG_SIZE, 64);
-        assert_eq!(Ed25519::PUB_SIZE, 32);
-        assert_eq!(Ed25519::PRV_SIZE, 32);
+        assert_eq!(SigAlg::Ed25519.name(), "Ed25519");
+        assert_eq!(SigAlg::Ed25519.sig_size(), 64);
+        assert_eq!(SigAlg::Ed25519.pub_size(), 32);
+        assert_eq!(SigAlg::Ed25519.prv_size(), 32);
     }
 }

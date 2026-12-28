@@ -38,6 +38,8 @@ pub mod key;
 #[allow(dead_code)] // Legacy helpers `check_time`/`check_pay_times` remain in `raw.rs`.
 mod raw;
 pub mod revoke;
+#[cfg(feature = "symmetric")]
+pub mod symmetric;
 pub mod timestamp;
 
 pub use alg::{

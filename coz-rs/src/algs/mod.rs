@@ -10,8 +10,14 @@
 //! - `bls12_381` (`bls12-381`): `BLS12-381` minimal-signature-size BLS
 //! - `mldsa` (`mldsa`): `MLDSA65-Ed25519` (RFC 10073 post-quantum composite)
 
+#[cfg(feature = "bls12-381")]
+pub mod bls12_381;
 #[cfg(feature = "ecdsa")]
 pub mod ecdsa;
 #[cfg(feature = "ed25519")]
 pub mod ed25519;
+#[cfg(feature = "es256k")]
+pub mod es256k;
 pub mod hash;
+#[cfg(feature = "mldsa")]
+pub mod mldsa;

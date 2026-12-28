@@ -44,6 +44,12 @@ pub use alg::{
     HmacHashAlgorithm, MIN_SYM_PRV_SIZE, Registry, SigAlg, SigningAlgorithm, SymmetricAlgorithm,
     b64_encoded_len, validate_alg_name,
 };
+#[cfg(feature = "blake3")]
+pub use algs::hash::Blake3;
+#[cfg(feature = "sha3")]
+pub use algs::hash::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
+#[cfg(feature = "sha2")]
+pub use algs::hash::{Sha224, Sha256, Sha384, Sha512};
 pub use b64::{B64, NonEmptyB64};
 // Re-export crypto primitives for downstream crates
 pub use base64ct;

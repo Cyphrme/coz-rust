@@ -447,6 +447,16 @@ pub trait HashStreamer: Send {
 
     /// Clone the current intermediate hash state into an independent streamer.
     fn clone_box(&self) -> Box<dyn HashStreamer>;
+
+    /// Compute the digest of all bytes written so far without mutating or
+    /// consuming this streamer.
+    ///
+    /// Matches Go's `hash.Hash.Sum` contract: subsequent [`update`](Self::update)
+    /// calls continue from the exact pre-call state.
+    #[must_use]
+    fn sum_cloned(&self) -> Vec<u8> {
+        self.clone_box().finalize_box()
+    }
 }
 
 /// Open trait for cryptographic hash algorithms usable with Coz.
@@ -908,11 +918,53 @@ impl Registry {
     /// Create a registry pre-populated with all built-in Coz 1.0 algorithms
     /// enabled by the active Cargo features.
     ///
-    /// Built-in algorithm implementations are wired into this constructor as
+    /// Built-in signing algorithm families are wired into this constructor as
     /// each family lands.
     #[must_use]
     pub fn standard() -> Self {
-        Self::new()
+        #[allow(unused_mut)]
+        let mut reg = Self::new();
+
+        #[cfg(feature = "sha2")]
+        {
+            reg.register_builtin_hash::<crate::algs::hash::Sha224>();
+            reg.register_builtin_hash::<crate::algs::hash::Sha256>();
+            reg.register_builtin_hash::<crate::algs::hash::Sha384>();
+            reg.register_builtin_hash::<crate::algs::hash::Sha512>();
+        }
+
+        #[cfg(feature = "sha3")]
+        {
+            reg.register_builtin_hash::<crate::algs::hash::Sha3_224>();
+            reg.register_builtin_hash::<crate::algs::hash::Sha3_256>();
+            reg.register_builtin_hash::<crate::algs::hash::Sha3_384>();
+            reg.register_builtin_hash::<crate::algs::hash::Sha3_512>();
+            reg.register_builtin_hash::<crate::algs::hash::Shake128>();
+            reg.register_builtin_hash::<crate::algs::hash::Shake256>();
+        }
+
+        #[cfg(feature = "blake3")]
+        {
+            reg.register_builtin_hash::<crate::algs::hash::Blake3>();
+        }
+
+        reg
+    }
+
+    #[cfg(all(
+        feature = "symmetric",
+        any(feature = "sha2", feature = "sha3", feature = "blake3")
+    ))]
+    fn register_builtin_hash<H: HmacHashAlgorithm>(&mut self) {
+        let _ = self.register_hmac_hash::<H>();
+    }
+
+    #[cfg(all(
+        not(feature = "symmetric"),
+        any(feature = "sha2", feature = "sha3", feature = "blake3")
+    ))]
+    fn register_builtin_hash<H: HashAlgorithm>(&mut self) {
+        let _ = self.register_hash::<H>();
     }
 
     /// Return `true` if `name` is registered in any category (hash, signing,
@@ -1269,6 +1321,191 @@ impl HashAlg {
     #[must_use]
     pub const fn digest_size_b64(self) -> usize {
         self.params().hash_size_b64
+    }
+
+    /// Compute the one-shot digest of `data` using this hash algorithm.
+    ///
+    /// Returns [`ErrorCode::UnknownAlg`](crate::ErrorCode::UnknownAlg) only if
+    /// the Cargo feature providing this hash family (`sha2`, `sha3`, or
+    /// `blake3`) is disabled.
+    pub fn hash(self, data: &[u8]) -> Result<Vec<u8>> {
+        #[cfg(not(any(feature = "sha2", feature = "sha3", feature = "blake3")))]
+        let _ = data;
+        match self {
+            #[cfg(feature = "sha2")]
+            Self::Sha224 => Ok(crate::algs::hash::Sha224::hash(data)),
+            #[cfg(feature = "sha2")]
+            Self::Sha256 => Ok(crate::algs::hash::Sha256::hash(data)),
+            #[cfg(feature = "sha2")]
+            Self::Sha384 => Ok(crate::algs::hash::Sha384::hash(data)),
+            #[cfg(feature = "sha2")]
+            Self::Sha512 => Ok(crate::algs::hash::Sha512::hash(data)),
+            #[cfg(not(feature = "sha2"))]
+            Self::Sha224 | Self::Sha256 | Self::Sha384 | Self::Sha512 => Err(Error::UnknownAlg(
+                format!("hash alg `{}` requires feature `sha2`", self.name()),
+            )),
+
+            #[cfg(feature = "sha3")]
+            Self::Sha3_224 => Ok(crate::algs::hash::Sha3_224::hash(data)),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_256 => Ok(crate::algs::hash::Sha3_256::hash(data)),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_384 => Ok(crate::algs::hash::Sha3_384::hash(data)),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_512 => Ok(crate::algs::hash::Sha3_512::hash(data)),
+            #[cfg(feature = "sha3")]
+            Self::Shake128 => Ok(crate::algs::hash::Shake128::hash(data)),
+            #[cfg(feature = "sha3")]
+            Self::Shake256 => Ok(crate::algs::hash::Shake256::hash(data)),
+            #[cfg(not(feature = "sha3"))]
+            Self::Sha3_224
+            | Self::Sha3_256
+            | Self::Sha3_384
+            | Self::Sha3_512
+            | Self::Shake128
+            | Self::Shake256 => Err(Error::UnknownAlg(format!(
+                "hash alg `{}` requires feature `sha3`",
+                self.name()
+            ))),
+
+            #[cfg(feature = "blake3")]
+            Self::Blake3 => Ok(crate::algs::hash::Blake3::hash(data)),
+            #[cfg(not(feature = "blake3"))]
+            Self::Blake3 => Err(Error::UnknownAlg(format!(
+                "hash alg `{}` requires feature `blake3`",
+                self.name()
+            ))),
+        }
+    }
+
+    /// Create a streaming hasher for this hash algorithm.
+    ///
+    /// Returns [`ErrorCode::UnknownAlg`](crate::ErrorCode::UnknownAlg) only if
+    /// the Cargo feature providing this hash family (`sha2`, `sha3`, or
+    /// `blake3`) is disabled.
+    pub fn new_streamer(self) -> Result<Box<dyn HashStreamer>> {
+        #[cfg(any(feature = "sha2", feature = "sha3", feature = "blake3"))]
+        fn streamer_for<H: HashAlgorithm>() -> Result<Box<dyn HashStreamer>> {
+            H::new_streamer().ok_or_else(|| {
+                Error::UnknownAlg(format!(
+                    "hash alg `{}` does not support streaming",
+                    H::PARAMS.name
+                ))
+            })
+        }
+
+        match self {
+            #[cfg(feature = "sha2")]
+            Self::Sha224 => streamer_for::<crate::algs::hash::Sha224>(),
+            #[cfg(feature = "sha2")]
+            Self::Sha256 => streamer_for::<crate::algs::hash::Sha256>(),
+            #[cfg(feature = "sha2")]
+            Self::Sha384 => streamer_for::<crate::algs::hash::Sha384>(),
+            #[cfg(feature = "sha2")]
+            Self::Sha512 => streamer_for::<crate::algs::hash::Sha512>(),
+            #[cfg(not(feature = "sha2"))]
+            Self::Sha224 | Self::Sha256 | Self::Sha384 | Self::Sha512 => Err(Error::UnknownAlg(
+                format!("hash alg `{}` requires feature `sha2`", self.name()),
+            )),
+
+            #[cfg(feature = "sha3")]
+            Self::Sha3_224 => streamer_for::<crate::algs::hash::Sha3_224>(),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_256 => streamer_for::<crate::algs::hash::Sha3_256>(),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_384 => streamer_for::<crate::algs::hash::Sha3_384>(),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_512 => streamer_for::<crate::algs::hash::Sha3_512>(),
+            #[cfg(feature = "sha3")]
+            Self::Shake128 => streamer_for::<crate::algs::hash::Shake128>(),
+            #[cfg(feature = "sha3")]
+            Self::Shake256 => streamer_for::<crate::algs::hash::Shake256>(),
+            #[cfg(not(feature = "sha3"))]
+            Self::Sha3_224
+            | Self::Sha3_256
+            | Self::Sha3_384
+            | Self::Sha3_512
+            | Self::Shake128
+            | Self::Shake256 => Err(Error::UnknownAlg(format!(
+                "hash alg `{}` requires feature `sha3`",
+                self.name()
+            ))),
+
+            #[cfg(feature = "blake3")]
+            Self::Blake3 => streamer_for::<crate::algs::hash::Blake3>(),
+            #[cfg(not(feature = "blake3"))]
+            Self::Blake3 => Err(Error::UnknownAlg(format!(
+                "hash alg `{}` requires feature `blake3`",
+                self.name()
+            ))),
+        }
+    }
+
+    /// Compute `HMAC(self, key, data)`.
+    ///
+    /// Returns [`ErrorCode::UnknownAlg`](crate::ErrorCode::UnknownAlg) if the
+    /// `symmetric` feature or the hash family's Cargo feature is disabled.
+    pub fn hmac(self, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+        #[cfg(not(all(
+            feature = "symmetric",
+            any(feature = "sha2", feature = "sha3", feature = "blake3")
+        )))]
+        let _ = (key, data);
+
+        #[cfg(not(feature = "symmetric"))]
+        {
+            Err(Error::UnknownAlg(format!(
+                "HMAC for `{}` requires feature `symmetric`",
+                self.name()
+            )))
+        }
+
+        #[cfg(feature = "symmetric")]
+        match self {
+            #[cfg(feature = "sha2")]
+            Self::Sha224 => crate::algs::hash::Sha224::hmac(key, data),
+            #[cfg(feature = "sha2")]
+            Self::Sha256 => crate::algs::hash::Sha256::hmac(key, data),
+            #[cfg(feature = "sha2")]
+            Self::Sha384 => crate::algs::hash::Sha384::hmac(key, data),
+            #[cfg(feature = "sha2")]
+            Self::Sha512 => crate::algs::hash::Sha512::hmac(key, data),
+            #[cfg(not(feature = "sha2"))]
+            Self::Sha224 | Self::Sha256 | Self::Sha384 | Self::Sha512 => Err(Error::UnknownAlg(
+                format!("hash alg `{}` requires feature `sha2`", self.name()),
+            )),
+
+            #[cfg(feature = "sha3")]
+            Self::Sha3_224 => crate::algs::hash::Sha3_224::hmac(key, data),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_256 => crate::algs::hash::Sha3_256::hmac(key, data),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_384 => crate::algs::hash::Sha3_384::hmac(key, data),
+            #[cfg(feature = "sha3")]
+            Self::Sha3_512 => crate::algs::hash::Sha3_512::hmac(key, data),
+            #[cfg(feature = "sha3")]
+            Self::Shake128 => crate::algs::hash::Shake128::hmac(key, data),
+            #[cfg(feature = "sha3")]
+            Self::Shake256 => crate::algs::hash::Shake256::hmac(key, data),
+            #[cfg(not(feature = "sha3"))]
+            Self::Sha3_224
+            | Self::Sha3_256
+            | Self::Sha3_384
+            | Self::Sha3_512
+            | Self::Shake128
+            | Self::Shake256 => Err(Error::UnknownAlg(format!(
+                "hash alg `{}` requires feature `sha3`",
+                self.name()
+            ))),
+
+            #[cfg(feature = "blake3")]
+            Self::Blake3 => crate::algs::hash::Blake3::hmac(key, data),
+            #[cfg(not(feature = "blake3"))]
+            Self::Blake3 => Err(Error::UnknownAlg(format!(
+                "hash alg `{}` requires feature `blake3`",
+                self.name()
+            ))),
+        }
     }
 }
 

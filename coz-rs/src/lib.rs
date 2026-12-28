@@ -14,20 +14,26 @@
 //!     .sign(&key)?;
 //! ```
 
+#![no_std]
 #![warn(missing_docs)]
 #![warn(rust_2018_idioms)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod alg;
 pub mod b64;
 pub mod canon;
 pub mod coz;
 pub mod error;
-#[cfg(test)]
+#[cfg(all(test, feature = "sha2"))]
 mod golden;
 pub mod key;
 mod raw;
 pub mod revoke;
+#[cfg(feature = "std")]
 mod strict;
 
 pub use alg::{Alg, Algorithm, ES256, ES384, ES512, Ed25519, HashAlg};
@@ -38,10 +44,12 @@ pub use canon::{
     check_unique_members, czd_for_alg,
 };
 pub use coz::{Coz, CozJson, Pay, PayBuilder, sign_json, verify_json};
+pub use digest;
 pub use error::{Error, Result};
 pub use key::{
     KeyPair, SigningKey, Thumbprint, VerifyingKey, compute_thumbprint_for_alg,
     signing_key_from_bytes,
 };
 pub use revoke::{RVK_MAX_SIZE, is_valid_rvk, revoke, revoke_json, validate_revoke_size};
-pub use {digest, sha2};
+#[cfg(feature = "sha2")]
+pub use sha2;

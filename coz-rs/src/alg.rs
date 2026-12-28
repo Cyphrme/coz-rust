@@ -3,7 +3,11 @@
 //! This module defines the sealed [`Algorithm`] trait and marker types for
 //! each supported algorithm: [`ES256`], [`ES384`], [`ES512`], and [`Ed25519`].
 
+use alloc::vec::Vec;
+use core::fmt;
+
 use digest::Digest;
+#[cfg(feature = "sha2")]
 use sha2::{Sha256, Sha384, Sha512};
 
 // ============================================================================
@@ -53,6 +57,7 @@ impl HashAlg {
     }
 
     /// Hash bytes using this algorithm.
+    #[cfg(feature = "sha2")]
     #[must_use]
     pub fn hash_bytes(self, data: &[u8]) -> Vec<u8> {
         match self {
@@ -63,8 +68,8 @@ impl HashAlg {
     }
 }
 
-impl std::fmt::Display for HashAlg {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for HashAlg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sha256 => write!(f, "SHA-256"),
             Self::Sha384 => write!(f, "SHA-384"),
@@ -114,6 +119,7 @@ pub struct ES256;
 
 impl private::Sealed for ES256 {}
 
+#[cfg(feature = "sha2")]
 impl Algorithm for ES256 {
     type Hasher = Sha256;
 
@@ -131,6 +137,7 @@ pub struct ES384;
 
 impl private::Sealed for ES384 {}
 
+#[cfg(feature = "sha2")]
 impl Algorithm for ES384 {
     type Hasher = Sha384;
 
@@ -149,6 +156,7 @@ pub struct ES512;
 
 impl private::Sealed for ES512 {}
 
+#[cfg(feature = "sha2")]
 impl Algorithm for ES512 {
     type Hasher = Sha512;
 
@@ -171,6 +179,7 @@ pub struct Ed25519;
 
 impl private::Sealed for Ed25519 {}
 
+#[cfg(feature = "sha2")]
 impl Algorithm for Ed25519 {
     type Hasher = Sha512;
 
@@ -242,10 +251,10 @@ impl Alg {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ES256 => ES256::NAME,
-            Self::ES384 => ES384::NAME,
-            Self::ES512 => ES512::NAME,
-            Self::Ed25519 => Ed25519::NAME,
+            Self::ES256 => "ES256",
+            Self::ES384 => "ES384",
+            Self::ES512 => "ES512",
+            Self::Ed25519 => "Ed25519",
         }
     }
 
@@ -253,10 +262,10 @@ impl Alg {
     #[must_use]
     pub const fn pub_size(self) -> usize {
         match self {
-            Self::ES256 => ES256::PUB_SIZE,
-            Self::ES384 => ES384::PUB_SIZE,
-            Self::ES512 => ES512::PUB_SIZE,
-            Self::Ed25519 => Ed25519::PUB_SIZE,
+            Self::ES256 => 64,
+            Self::ES384 => 96,
+            Self::ES512 => 132,
+            Self::Ed25519 => 32,
         }
     }
 
@@ -264,10 +273,10 @@ impl Alg {
     #[must_use]
     pub const fn prv_size(self) -> usize {
         match self {
-            Self::ES256 => ES256::PRV_SIZE,
-            Self::ES384 => ES384::PRV_SIZE,
-            Self::ES512 => ES512::PRV_SIZE,
-            Self::Ed25519 => Ed25519::PRV_SIZE,
+            Self::ES256 => 32,
+            Self::ES384 => 48,
+            Self::ES512 => 66,
+            Self::Ed25519 => 32,
         }
     }
 
@@ -278,16 +287,16 @@ impl Alg {
     #[must_use]
     pub const fn hash_alg(self) -> HashAlg {
         match self {
-            Self::ES256 => ES256::HASH_ALG,
-            Self::ES384 => ES384::HASH_ALG,
-            Self::ES512 => ES512::HASH_ALG,
-            Self::Ed25519 => Ed25519::HASH_ALG,
+            Self::ES256 => HashAlg::Sha256,
+            Self::ES384 => HashAlg::Sha384,
+            Self::ES512 => HashAlg::Sha512,
+            Self::Ed25519 => HashAlg::Sha512,
         }
     }
 }
 
-impl std::fmt::Display for Alg {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Alg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.name())
     }
 }

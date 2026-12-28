@@ -1,5 +1,7 @@
 //! Error types for the Coz library.
 
+use alloc::string::String;
+
 use thiserror::Error;
 
 /// The main error type for Coz operations.
@@ -72,4 +74,4 @@ pub enum Error {
 }
 
 /// Result type alias for Coz operations.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;

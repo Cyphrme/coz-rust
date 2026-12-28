@@ -1,5 +1,5 @@
 [package]
-categories    = ["cryptography", "authentication"]
+categories    = ["cryptography", "authentication", "no-std"]
 description   = "Coz cryptographic JSON messaging specification"
 documentation = "https://docs.rs/coz-rs"
 edition       = "2024"
@@ -10,28 +10,84 @@ repository    = "https://github.com/Cyphrme/coz-rust"
 rust-version  = "1.88"
 version       = "0.7.0"
 
+[features]
+default = [
+    "std",
+    "ecdsa",
+    "es256k",
+    "ed25519",
+    "mldsa",
+    "sha2",
+    "sha3",
+    "blake3",
+    "symmetric",
+]
+full = ["default", "bls12-381"]
+std = [
+    "dep:getrandom",
+    "getrandom?/std",
+    "indexmap/std",
+    "serde/std",
+    "serde_json/std",
+    "thiserror/std",
+    "zeroize/std",
+    "blake3?/std",
+    "ecdsa?/std",
+    "ed25519-zebra?/std",
+    "k256?/std",
+    "ml-dsa?/getrandom",
+    "p256?/std",
+    "p384?/std",
+    "p521?/std",
+]
+sha2 = ["dep:sha2"]
+sha3 = ["dep:sha3"]
+blake3 = ["dep:blake3"]
+ecdsa = ["sha2", "dep:ecdsa", "dep:p256", "dep:p384", "dep:p521"]
+es256k = ["sha2", "dep:ecdsa", "dep:k256"]
+ed25519 = ["sha2", "dep:ed25519-zebra", "dep:ed25519-dalek", "dep:curve25519-dalek"]
+bls12-381 = ["sha2", "dep:blst"]
+mldsa = ["ed25519", "dep:ml-dsa"]
+symmetric = ["dep:hmac"]
+
 [dependencies]
-# Serialization
+# Serialization (no_std + alloc capable)
 base64ct   = { workspace = true }
-indexmap   = { version = "2", features = ["serde"] }
-serde      = { version = "1", features = ["derive"] }
-serde_json = { workspace = true }
+indexmap   = { version = "2", default-features = false, features = ["serde"] }
+serde      = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc", "raw_value"] }
 
-# Cryptography - RustCrypto ecosystem
-digest    = "0.10"
-rand      = "0.8"
-sha2      = "0.10"
-thiserror = "1"
+# Core error, memory hygiene, RNG & crypto traits
+digest    = { version = "0.11", default-features = false, features = ["alloc", "mac"] }
+getrandom = { version = "0.4", default-features = false, features = ["sys_rng"], optional = true }
+rand_core = { version = "0.10", default-features = false }
+signature = { version = "3.0", default-features = false, features = ["alloc"] }
+thiserror = { version = "2", default-features = false }
+zeroize   = { version = "1.9", default-features = false, features = ["alloc", "derive"] }
 
-# ECDSA curves (re-export ecdsa/signature traits internally)
-p256 = { version = "0.14", features = ["ecdsa", "serde"] }
-p384 = { version = "0.14", features = ["ecdsa", "serde"] }
-p521 = { version = "0.14", features = ["ecdsa", "serde"] }
+# Hash families
+blake3 = { version = "1.8", default-features = false, optional = true }
+hmac   = { version = "0.13", default-features = false, optional = true }
+sha2   = { version = "0.11", default-features = false, optional = true }
+sha3   = { version = "0.12", default-features = false, optional = true }
 
-# Ed25519
-# ZIP-215 / Coz #16 verification (cofactored, accepts non-canonical and
-# low-order points); also signs, so ed25519-dalek is not needed.
-ed25519-zebra = { version = "5.0.1", default-features = false, features = ["std"] }
+# ECDSA curves
+ecdsa = { version = "0.17", default-features = false, features = ["alloc", "digest"], optional = true }
+k256  = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "serde"], optional = true }
+p256  = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "serde"], optional = true }
+p384  = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "serde"], optional = true }
+p521  = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "serde"], optional = true }
+
+# Ed25519 / Ed25519ph (ZIP-215 cofactored verification + RFC 8032 signing)
+curve25519-dalek = { version = "5.1", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"], optional = true }
+ed25519-dalek    = { version = "3.0", default-features = false, features = ["alloc", "digest", "fast", "hazmat", "zeroize"], optional = true }
+ed25519-zebra    = { version = "5.0", default-features = false, features = ["alloc"], optional = true }
+
+# BLS12-381 (minimal-signature-size, opt-in via `bls12-381` / `full`)
+blst = { version = "0.3", default-features = false, optional = true }
+
+# Post-quantum composite ML-DSA-65 + Ed25519 (RFC 10073)
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "rand_core", "zeroize"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

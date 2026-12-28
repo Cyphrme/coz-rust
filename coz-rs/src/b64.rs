@@ -15,6 +15,9 @@
 //! pub struct Digest(#[serde(with = "crate::b64")] Vec<u8>);
 //! ```
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Deserializer, Serializer, de};
 
@@ -31,6 +34,8 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use serde::{Deserialize, Serialize};
 
     use super::*;

@@ -3,7 +3,13 @@
 //! This module provides [`Pay`] (payload), [`PayBuilder`] for ergonomic
 //! construction, and [`Coz`] for signed messages.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+
 use base64ct::{Base64UrlUnpadded, Encoding};
+#[cfg(feature = "std")]
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -13,7 +19,56 @@ use crate::canon::{Cad, Czd, canonical_hash};
 use crate::error::Result;
 use crate::key::{SigningKey, Thumbprint, VerifyingKey};
 use crate::raw;
+#[cfg(feature = "std")]
 use crate::strict::StrictMap;
+
+#[cfg(feature = "std")]
+type ExtraMap = IndexMap<String, Value>;
+#[cfg(not(feature = "std"))]
+type ExtraMap = alloc::collections::BTreeMap<String, Value>;
+
+#[cfg(not(feature = "std"))]
+struct StrictMap(ExtraMap);
+
+#[cfg(not(feature = "std"))]
+impl<'de> Deserialize<'de> for StrictMap {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+        use core::fmt;
+
+        use serde::de::{self, MapAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictMap;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> core::result::Result<Self::Value, A::Error> {
+                let mut out = ExtraMap::new();
+                while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                    if out.contains_key(&k) {
+                        return Err(de::Error::custom(format!("duplicate field `{k}`")));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(StrictMap(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+#[cfg(feature = "std")]
+fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
+    m.shift_remove(key)
+}
+
+#[cfg(not(feature = "std"))]
+fn map_remove(m: &mut ExtraMap, key: &str) -> Option<Value> {
+    m.remove(key)
+}
 
 // ============================================================================
 // Pay - Payload
@@ -56,11 +111,13 @@ pub struct Pay {
 
     /// Additional custom fields.
     #[serde(flatten)]
-    pub extra: IndexMap<String, Value>,
+    pub extra: ExtraMap,
 }
 
 /// Helper for optional b64 fields.
 mod option_b64 {
+    use alloc::vec::Vec;
+
     use base64ct::{Base64UrlUnpadded, Encoding};
     use serde::Serializer;
 
@@ -78,16 +135,16 @@ mod option_b64 {
 impl<'de> Deserialize<'de> for Pay {
     /// Refuses duplicate members at any depth and `now`/`rvk` outside
     /// 0..=2^53-1 or not an integer (README).
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         use serde::de::Error as _;
 
         let StrictMap(mut m) = StrictMap::deserialize(deserializer)?;
 
         fn take<T: serde::de::DeserializeOwned, E: serde::de::Error>(
-            m: &mut IndexMap<String, Value>,
+            m: &mut ExtraMap,
             name: &str,
-        ) -> std::result::Result<Option<T>, E> {
-            match m.shift_remove(name) {
+        ) -> core::result::Result<Option<T>, E> {
+            match map_remove(m, name) {
                 None | Some(Value::Null) => Ok(None),
                 Some(v) => serde_json::from_value(v)
                     .map(Some)
@@ -95,9 +152,9 @@ impl<'de> Deserialize<'de> for Pay {
             }
         }
         fn time<E: serde::de::Error>(
-            m: &mut IndexMap<String, Value>,
+            m: &mut ExtraMap,
             name: &str,
-        ) -> std::result::Result<Option<i64>, E> {
+        ) -> core::result::Result<Option<i64>, E> {
             let Some(n) = take::<i64, E>(m, name)? else {
                 return Ok(None);
             };
@@ -247,7 +304,7 @@ pub struct Coz<A: Algorithm> {
     czd: Czd,
 
     /// Phantom for algorithm.
-    _marker: std::marker::PhantomData<A>,
+    _marker: PhantomData<A>,
 }
 
 impl<A> Coz<A>
@@ -278,7 +335,7 @@ where
             sig,
             cad,
             czd,
-            _marker: std::marker::PhantomData,
+            _marker: PhantomData,
         })
     }
 
@@ -343,11 +400,11 @@ impl<'de> Deserialize<'de> for CozJson {
     /// Accepts the plain form `{"pay":..,"sig":..}` and the wrapped form
     /// `{"coz":{"pay":..,"sig":..}}` (README, "Coz object"), refusing
     /// duplicate members at any depth.
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         use serde::de::Error as _;
 
         let StrictMap(mut top) = StrictMap::deserialize(deserializer)?;
-        let mut m = match top.shift_remove("coz") {
+        let mut m = match map_remove(&mut top, "coz") {
             None => top,
             Some(Value::Object(inner)) => {
                 if top.contains_key("pay") || top.contains_key("sig") {
@@ -355,14 +412,12 @@ impl<'de> Deserialize<'de> for CozJson {
                         "`coz` wrapper beside top-level `pay` or `sig`",
                     ));
                 }
-                inner.into_iter().collect::<IndexMap<_, _>>()
+                inner.into_iter().collect::<ExtraMap>()
             },
             Some(_) => return Err(D::Error::custom("`coz` must be an object")),
         };
-        let pay = m
-            .shift_remove("pay")
-            .ok_or_else(|| D::Error::missing_field("pay"))?;
-        let sig = match m.shift_remove("sig") {
+        let pay = map_remove(&mut m, "pay").ok_or_else(|| D::Error::missing_field("pay"))?;
+        let sig = match map_remove(&mut m, "sig") {
             Some(Value::String(s)) => {
                 Base64UrlUnpadded::decode_vec(&s).map_err(D::Error::custom)?
             },
@@ -374,7 +429,7 @@ impl<'de> Deserialize<'de> for CozJson {
 }
 
 impl<A: Algorithm + crate::key::ops::KeyOps> Serialize for Coz<A> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
@@ -409,17 +464,31 @@ impl<A: Algorithm + crate::key::ops::KeyOps> Serialize for Coz<A> {
 /// let valid = verify_json(pay_json, &sig, "ES256", &pub_bytes);
 /// ```
 pub fn verify_json(pay_json: &[u8], sig: &[u8], alg: &str, pub_bytes: &[u8]) -> Option<bool> {
-    use crate::alg::{ES256, ES384, ES512, Ed25519};
-
     match alg {
-        "ES256" => Some(verify_with_alg::<ES256>(pay_json, sig, pub_bytes)),
-        "ES384" => Some(verify_with_alg::<ES384>(pay_json, sig, pub_bytes)),
-        "ES512" => Some(verify_with_alg::<ES512>(pay_json, sig, pub_bytes)),
-        "Ed25519" => Some(verify_with_alg::<Ed25519>(pay_json, sig, pub_bytes)),
-        _ => None,
+        #[cfg(feature = "ecdsa")]
+        "ES256" => Some(verify_with_alg::<crate::alg::ES256>(
+            pay_json, sig, pub_bytes,
+        )),
+        #[cfg(feature = "ecdsa")]
+        "ES384" => Some(verify_with_alg::<crate::alg::ES384>(
+            pay_json, sig, pub_bytes,
+        )),
+        #[cfg(feature = "ecdsa")]
+        "ES512" => Some(verify_with_alg::<crate::alg::ES512>(
+            pay_json, sig, pub_bytes,
+        )),
+        #[cfg(feature = "ed25519")]
+        "Ed25519" => Some(verify_with_alg::<crate::alg::Ed25519>(
+            pay_json, sig, pub_bytes,
+        )),
+        _ => {
+            let _ = (pay_json, sig, pub_bytes);
+            None
+        },
     }
 }
 
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 fn verify_with_alg<A>(pay_json: &[u8], sig: &[u8], pub_bytes: &[u8]) -> bool
 where
     A: Algorithm + crate::key::ops::KeyOps,
@@ -438,11 +507,13 @@ where
 }
 
 /// Canonical digest of a raw pay, after the README's `now`/`rvk` range rule.
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 fn checked_cad<A: Algorithm>(pay_json: &[u8]) -> Result<Cad> {
     raw::check_pay_times(&raw::members(pay_json)?)?;
     canonical_hash::<A>(pay_json, None)
 }
 
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 fn create_verifying_key<A>(pub_bytes: &[u8]) -> Option<VerifyingKey<A>>
 where
     A: Algorithm + crate::key::ops::KeyOps,
@@ -471,17 +542,23 @@ pub fn sign_json(
     prv_bytes: &[u8],
     pub_bytes: &[u8],
 ) -> Option<(Vec<u8>, Cad)> {
-    use crate::alg::{ES256, ES384, ES512, Ed25519};
-
     match alg {
-        "ES256" => sign_with_alg::<ES256>(pay_json, prv_bytes, pub_bytes),
-        "ES384" => sign_with_alg::<ES384>(pay_json, prv_bytes, pub_bytes),
-        "ES512" => sign_with_alg::<ES512>(pay_json, prv_bytes, pub_bytes),
-        "Ed25519" => sign_with_alg::<Ed25519>(pay_json, prv_bytes, pub_bytes),
-        _ => None,
+        #[cfg(feature = "ecdsa")]
+        "ES256" => sign_with_alg::<crate::alg::ES256>(pay_json, prv_bytes, pub_bytes),
+        #[cfg(feature = "ecdsa")]
+        "ES384" => sign_with_alg::<crate::alg::ES384>(pay_json, prv_bytes, pub_bytes),
+        #[cfg(feature = "ecdsa")]
+        "ES512" => sign_with_alg::<crate::alg::ES512>(pay_json, prv_bytes, pub_bytes),
+        #[cfg(feature = "ed25519")]
+        "Ed25519" => sign_with_alg::<crate::alg::Ed25519>(pay_json, prv_bytes, pub_bytes),
+        _ => {
+            let _ = (pay_json, prv_bytes, pub_bytes);
+            None
+        },
     }
 }
 
+#[cfg(any(feature = "ecdsa", feature = "ed25519"))]
 fn sign_with_alg<A>(pay_json: &[u8], prv_bytes: &[u8], _pub_bytes: &[u8]) -> Option<(Vec<u8>, Cad)>
 where
     A: Algorithm + crate::key::ops::KeyOps,
@@ -500,7 +577,7 @@ where
 // Tests
 // ============================================================================
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std", feature = "ecdsa"))]
 mod tests {
     use super::*;
     use crate::alg::ES256;

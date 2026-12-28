@@ -3,8 +3,16 @@
 //! This module provides functions for extracting field order, generating
 //! canonical JSON forms, and computing canonical digests.
 
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
 use digest::Digest;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sha2")]
 use sha2::Sha256;
 
 use crate::alg::Algorithm;
@@ -50,8 +58,8 @@ impl Cad {
     }
 }
 
-impl std::fmt::Display for Cad {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Cad {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_b64())
     }
 }
@@ -101,8 +109,8 @@ impl Czd {
     }
 }
 
-impl std::fmt::Display for Czd {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Czd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_b64())
     }
 }
@@ -156,7 +164,7 @@ pub fn canonical(input: &[u8], fields: Option<&[&str]>) -> Result<Vec<u8>> {
     let selected: Vec<&raw::Member> = match fields {
         None => members.iter().collect(),
         Some(list) => {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = BTreeSet::new();
             list.iter()
                 .filter(|f| seen.insert(**f))
                 .filter_map(|f| members.iter().find(|m| m.name == *f))
@@ -189,14 +197,22 @@ pub fn canonical_hash<A: Algorithm>(input: &[u8], fields: Option<&[&str]>) -> Re
 ///
 /// Returns `None` for unknown algorithms.
 pub fn canonical_hash_for_alg(input: &[u8], alg: &str, fields: Option<&[&str]>) -> Option<Cad> {
-    use crate::alg::{ES256, ES384, ES512, Ed25519};
+    #[cfg(feature = "sha2")]
+    {
+        use crate::alg::{ES256, ES384, ES512, Ed25519};
 
-    match alg {
-        "ES256" => canonical_hash::<ES256>(input, fields).ok(),
-        "ES384" => canonical_hash::<ES384>(input, fields).ok(),
-        "ES512" => canonical_hash::<ES512>(input, fields).ok(),
-        "Ed25519" => canonical_hash::<Ed25519>(input, fields).ok(),
-        _ => None,
+        match alg {
+            "ES256" => canonical_hash::<ES256>(input, fields).ok(),
+            "ES384" => canonical_hash::<ES384>(input, fields).ok(),
+            "ES512" => canonical_hash::<ES512>(input, fields).ok(),
+            "Ed25519" => canonical_hash::<Ed25519>(input, fields).ok(),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "sha2"))]
+    {
+        let _ = (input, alg, fields);
+        None
     }
 }
 
@@ -204,18 +220,27 @@ pub fn canonical_hash_for_alg(input: &[u8], alg: &str, fields: Option<&[&str]>) 
 ///
 /// Returns `None` for unknown algorithms.
 pub fn czd_for_alg(cad: &Cad, sig: &[u8], alg: &str) -> Option<Czd> {
-    use crate::alg::{ES256, ES384, ES512, Ed25519};
+    #[cfg(feature = "sha2")]
+    {
+        use crate::alg::{ES256, ES384, ES512, Ed25519};
 
-    match alg {
-        "ES256" => Some(Czd::compute::<ES256>(cad, sig)),
-        "ES384" => Some(Czd::compute::<ES384>(cad, sig)),
-        "ES512" => Some(Czd::compute::<ES512>(cad, sig)),
-        "Ed25519" => Some(Czd::compute::<Ed25519>(cad, sig)),
-        _ => None,
+        match alg {
+            "ES256" => Some(Czd::compute::<ES256>(cad, sig)),
+            "ES384" => Some(Czd::compute::<ES384>(cad, sig)),
+            "ES512" => Some(Czd::compute::<ES512>(cad, sig)),
+            "Ed25519" => Some(Czd::compute::<Ed25519>(cad, sig)),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "sha2"))]
+    {
+        let _ = (cad, sig, alg);
+        None
     }
 }
 
 /// Compute a hash using SHA-256 (for thumbprints).
+#[cfg(feature = "sha2")]
 pub fn hash_sha256(input: &[u8]) -> Vec<u8> {
     Sha256::digest(input).to_vec()
 }

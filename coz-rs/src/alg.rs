@@ -1106,6 +1106,12 @@ impl Registry {
             let _ = reg.register_sig::<crate::algs::ed25519::Ed25519ph>();
         }
 
+        #[cfg(feature = "ed448")]
+        {
+            let _ = reg.register_sig::<crate::algs::ed448::Ed448>();
+            let _ = reg.register_sig::<crate::algs::ed448::Ed448ph>();
+        }
+
         #[cfg(feature = "bls12-381")]
         {
             let _ = reg.register_sig::<crate::algs::bls12_381::Bls12_381>();
@@ -1750,6 +1756,10 @@ pub enum SigAlg {
     Ed25519,
     /// Pre-hashed EdDSA over Curve25519 (RFC 8032 Ed25519ph, ZIP-215 verification).
     Ed25519ph,
+    /// EdDSA over Curve448 (pure RFC 8032 Ed448, cofactored verification).
+    Ed448,
+    /// Pre-hashed EdDSA over Curve448 (RFC 8032 Ed448ph, cofactored verification).
+    Ed448ph,
     /// Minimal-signature-size BLS over BLS12-381 (NUL ciphersuite).
     Bls12_381,
     /// Post-quantum composite ML-DSA-65 + Ed25519 (RFC 10073).
@@ -1758,13 +1768,15 @@ pub enum SigAlg {
 
 impl SigAlg {
     /// All built-in Coz 1.0 signing algorithms in canonical registry order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Es256,
         Self::Es384,
         Self::Es512,
         Self::Es256k,
         Self::Ed25519,
         Self::Ed25519ph,
+        Self::Ed448,
+        Self::Ed448ph,
         Self::Bls12_381,
         Self::Mldsa65Ed25519,
     ];
@@ -1845,6 +1857,28 @@ impl SigAlg {
                 32,
                 64,
             ),
+            Self::Ed448 => AlgParams::signing(
+                "Ed448",
+                GenAlg::EdDsa,
+                FamAlg::Ec,
+                Some(Curve::Curve448),
+                "SHAKE256",
+                64,
+                57,
+                57,
+                114,
+            ),
+            Self::Ed448ph => AlgParams::signing(
+                "Ed448ph",
+                GenAlg::EdDsa,
+                FamAlg::Ec,
+                Some(Curve::Curve448),
+                "SHAKE256",
+                64,
+                57,
+                57,
+                114,
+            ),
             Self::Bls12_381 => AlgParams::signing(
                 "BLS12-381",
                 GenAlg::Bls,
@@ -1877,6 +1911,7 @@ impl SigAlg {
             Self::Es256 | Self::Es256k | Self::Bls12_381 => HashAlg::Sha256,
             Self::Es384 => HashAlg::Sha384,
             Self::Es512 | Self::Ed25519 | Self::Ed25519ph | Self::Mldsa65Ed25519 => HashAlg::Sha512,
+            Self::Ed448 | Self::Ed448ph => HashAlg::Shake256,
         }
     }
 
@@ -1923,6 +1958,8 @@ impl FromStr for SigAlg {
             "ES256k" => Ok(Self::Es256k),
             "Ed25519" => Ok(Self::Ed25519),
             "Ed25519ph" => Ok(Self::Ed25519ph),
+            "Ed448" => Ok(Self::Ed448),
+            "Ed448ph" => Ok(Self::Ed448ph),
             "BLS12-381" => Ok(Self::Bls12_381),
             "MLDSA65-Ed25519" => Ok(Self::Mldsa65Ed25519),
             other => Err(Error::UnknownAlg(format!("unknown signing alg `{other}`"))),
@@ -2434,7 +2471,7 @@ mod tests {
 
     #[test]
     fn sig_alg_round_trip_and_params() {
-        assert_eq!(SigAlg::ALL.len(), 8);
+        assert_eq!(SigAlg::ALL.len(), 10);
         for s in SigAlg::ALL {
             let p = s.params();
             assert_eq!(p.use_kind, AlgUse::Sig);
@@ -2588,6 +2625,16 @@ mod tests {
         assert_eq!(SigAlg::Ed25519.sig_size(), 64);
         assert_eq!(SigAlg::Ed25519.pub_size(), 32);
         assert_eq!(SigAlg::Ed25519.prv_size(), 32);
+
+        assert_eq!(SigAlg::Ed448.name(), "Ed448");
+        assert_eq!(SigAlg::Ed448.sig_size(), 114);
+        assert_eq!(SigAlg::Ed448.pub_size(), 57);
+        assert_eq!(SigAlg::Ed448.prv_size(), 57);
+
+        assert_eq!(SigAlg::Ed448ph.name(), "Ed448ph");
+        assert_eq!(SigAlg::Ed448ph.sig_size(), 114);
+        assert_eq!(SigAlg::Ed448ph.pub_size(), 57);
+        assert_eq!(SigAlg::Ed448ph.prv_size(), 57);
     }
 
     #[test]
@@ -2617,6 +2664,9 @@ mod tests {
         }
         if cfg!(feature = "ed25519") {
             expected_sigs.extend(["Ed25519", "Ed25519ph"]);
+        }
+        if cfg!(feature = "ed448") {
+            expected_sigs.extend(["Ed448", "Ed448ph"]);
         }
         if cfg!(feature = "bls12-381") {
             expected_sigs.push("BLS12-381");

@@ -98,6 +98,7 @@ fn load_vector_seeds() -> VectorSeeds {
     feature = "ecdsa",
     feature = "es256k",
     feature = "ed25519",
+    feature = "ed448",
     feature = "bls12-381",
     feature = "mldsa",
     all(feature = "symmetric", feature = "sha2")
@@ -224,6 +225,7 @@ fn shared_registry() -> Registry {
         feature = "ecdsa",
         feature = "es256k",
         feature = "ed25519",
+        feature = "ed448",
         feature = "bls12-381",
         feature = "mldsa",
         all(feature = "symmetric", feature = "sha2")
@@ -235,6 +237,7 @@ fn shared_registry() -> Registry {
         feature = "ecdsa",
         feature = "es256k",
         feature = "ed25519",
+        feature = "ed448",
         feature = "bls12-381",
         feature = "mldsa",
         all(feature = "symmetric", feature = "sha2")
@@ -783,6 +786,7 @@ proptest! {
     feature = "ecdsa",
     feature = "es256k",
     feature = "ed25519",
+    feature = "ed448",
     feature = "bls12-381",
     feature = "mldsa",
     all(feature = "symmetric", feature = "sha2")
@@ -800,6 +804,8 @@ mod sign_verify_props {
         algs.push("ES256k");
         #[cfg(feature = "ed25519")]
         algs.extend_from_slice(&["Ed25519", "Ed25519ph"]);
+        #[cfg(feature = "ed448")]
+        algs.extend_from_slice(&["Ed448", "Ed448ph"]);
         #[cfg(all(feature = "symmetric", feature = "sha2"))]
         algs.extend_from_slice(&["HS256", "HS512"]);
         algs

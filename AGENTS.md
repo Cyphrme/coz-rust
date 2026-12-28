@@ -28,8 +28,8 @@ carrying legacy compatibility shims once downstream callers are updated.
 - **MSRV & edition:** Rust `1.88.0`, edition `2024` (pinned in
   `rust-toolchain.toml`). Do not raise MSRV above `1.88`.
 - **Feature matrix:**
-  - `default`: pure Rust (`std`, `ecdsa`, `es256k`, `ed25519`, `mldsa`, `sha2`,
-    `sha3`, `blake3`, `symmetric`).
+  - `default`: pure Rust (`std`, `ecdsa`, `es256k`, `ed25519`, `ed448`, `mldsa`,
+    `sha2`, `sha3`, `blake3`, `symmetric`).
   - `full`: `default` + `bls12-381` (uses `blst`, which compiles C/assembly).
 - **Coz 1.0 conformance:**
   - Strict canonical RFC 4648 URL-safe unpadded base64 (`b64ut`): reject
@@ -64,9 +64,3 @@ cargo fmt --check
   crate currently matches the `ecdsa 0.17` / `digest 0.11` stack.
   *Signpost:* Revisit if `p224` publishes a `0.14` release aligned with
   `elliptic-curve 0.14`.
-- **`Ed448` / `Ed448ph`:** Deferred. No audited pure-Rust `no_std` Ed448 crate
-  currently aligns with `digest 0.11` and Coz's cofactored `[4]R = [4]([s]B - [k]A)`
-  verification rules (`S < L`, accept `S = 0` and low-order points, reject
-  non-canonical encodings).
-  *Signpost:* Revisit when an audited `no_std` Ed448 implementation aligns with
-  `digest 0.11` or if a dedicated curve448 implementation is scoped.

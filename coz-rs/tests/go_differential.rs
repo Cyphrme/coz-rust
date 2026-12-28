@@ -3,11 +3,14 @@
 //!
 //! Covers BOTH directions (`Rust -> Go` and `Go -> Rust`) across:
 //! - All enabled built-in signing algorithms (`ES256`, `ES384`, `ES512`,
-//!   `ES256k`, `Ed25519`, `Ed25519ph`, `BLS12-381`, `MLDSA65-Ed25519`)
+//!   `ES256k`, `Ed25519`, `Ed25519ph`, `Ed448`, `Ed448ph`, `BLS12-381`,
+//!   `MLDSA65-Ed25519`)
 //! - Symmetric HMAC signing algorithms (`HS256`, `HS512`) registered in both
 //!   implementations
 //! - All enabled Coz 1.0 hashes (`SHA-224`..`BLAKE3`, 11 total) via
 //!   `ExternalDigest` (`<alg>:<b64ut>` and `coz:<alg>:<b64ut>`)
+//! - Byte-for-byte parity between `tests/fixtures/{errors,vectors}.json` and
+//!   the sibling Go repository's `test/{errors,vectors}.json`
 //!
 //! Cleanly skips with a notice on stderr ONLY when `go` or the sibling `Coz`
 //! repository is genuinely absent from the environment. Never writes into the
@@ -153,6 +156,8 @@ fn enabled_signing_algs() -> Vec<&'static str> {
     algs.push("ES256k");
     #[cfg(feature = "ed25519")]
     algs.extend_from_slice(&["Ed25519", "Ed25519ph"]);
+    #[cfg(feature = "ed448")]
+    algs.extend_from_slice(&["Ed448", "Ed448ph"]);
     #[cfg(feature = "bls12-381")]
     algs.push("BLS12-381");
     #[cfg(feature = "mldsa")]
@@ -1109,4 +1114,31 @@ fn go_rust_bidirectional_differential_interop() {
         hash_inputs.len(),
         hash_algs.len() * hash_inputs.len()
     );
+}
+
+#[test]
+fn upstream_conformance_fixtures_match_go_repo() {
+    let Some(coz_dir) = locate_go_coz_repo() else {
+        eprintln!(
+            "skipping upstream fixture drift check: sibling Coz repo (`Coz/go.mod`) not found (set COZ_GO_DIR to override)"
+        );
+        return;
+    };
+
+    let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for name in ["errors.json", "vectors.json"] {
+        let local_path = fixtures_dir.join(name);
+        let upstream_path = coz_dir.join("test").join(name);
+        let local = fs::read(&local_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", local_path.display()));
+        let upstream = fs::read(&upstream_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", upstream_path.display()));
+        assert_eq!(
+            local,
+            upstream,
+            "fixture drift detected: {} differs from upstream {}",
+            local_path.display(),
+            upstream_path.display()
+        );
+    }
 }

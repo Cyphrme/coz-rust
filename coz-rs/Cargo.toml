@@ -16,6 +16,7 @@ default = [
     "ecdsa",
     "es256k",
     "ed25519",
+    "ed448",
     "mldsa",
     "sha2",
     "sha3",
@@ -45,6 +46,7 @@ blake3 = ["dep:blake3"]
 ecdsa = ["sha2", "dep:ecdsa", "dep:p256", "dep:p384", "dep:p521"]
 es256k = ["sha2", "dep:ecdsa", "dep:k256"]
 ed25519 = ["sha2", "dep:ed25519-zebra", "dep:ed25519-dalek", "dep:curve25519-dalek"]
+ed448 = ["sha3", "dep:ed448-goldilocks-plus"]
 bls12-381 = ["sha2", "dep:blst"]
 mldsa = ["ed25519", "dep:ml-dsa"]
 symmetric = ["dep:hmac"]
@@ -67,8 +69,8 @@ zeroize   = { version = "1.9", default-features = false, features = ["alloc", "d
 blake3 = { version = "1.8", default-features = false, optional = true }
 hmac   = { version = "0.13", default-features = false, optional = true }
 sha2   = { version = "0.11", default-features = false, optional = true }
-sha3   = { version = "0.12", default-features = false, optional = true }
-shake  = { version = "0.1", default-features = false, optional = true }
+sha3   = { version = "0.12", default-features = false, features = ["zeroize"], optional = true }
+shake  = { version = "0.1", default-features = false, features = ["zeroize"], optional = true }
 
 # ECDSA curves
 ecdsa = { version = "0.17", default-features = false, features = ["alloc", "digest"], optional = true }
@@ -81,6 +83,9 @@ p521  = { version = "0.14", default-features = false, features = ["alloc", "ecds
 curve25519-dalek = { version = "5.1", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"], optional = true }
 ed25519-dalek    = { version = "3.0", default-features = false, features = ["alloc", "digest", "fast", "hazmat", "zeroize"], optional = true }
 ed25519-zebra    = { version = "5.0", default-features = false, features = ["alloc"], optional = true }
+
+# Ed448 / Ed448ph (RFC 8032 signing + cofactored Curve448 verification)
+ed448-goldilocks-plus = { version = "0.18.2", default-features = false, features = ["zeroize"], optional = true }
 
 # BLS12-381 (minimal-signature-size, opt-in via `bls12-381` / `full`)
 blst = { version = "0.3", default-features = false, features = ["portable", "no-threads"], optional = true }

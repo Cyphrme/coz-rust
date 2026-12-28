@@ -9,9 +9,9 @@
 //! - `vectors_json_schema_and_codes_valid` validates that `vectors.json` parses
 //!   cleanly and every referenced error code exists in [`ErrorCode`].
 //! - `vectors_json_conformance` executes every enabled case in `vectors.json`
-//!   through [`Registry::standard()`], skipping only permanently deferred
-//!   algorithms (`Ed448`, `Ed448ph`) and algorithms whose Cargo feature is
-//!   disabled, and asserting exact pass counts.
+//!   through [`Registry::standard()`], skipping only algorithms whose Cargo
+//!   feature is disabled, and asserting exact pass counts (**119/119 = 100%**
+//!   under `--all-features`).
 
 use std::collections::BTreeMap;
 
@@ -22,10 +22,6 @@ use serde_json::value::RawValue;
 
 const ERRORS_JSON: &str = include_str!("fixtures/errors.json");
 const VECTORS_JSON: &str = include_str!("fixtures/vectors.json");
-
-/// Algorithms intentionally deferred from the initial Coz 1.0 Rust scope.
-#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
-const DEFERRED_ALGS: &[&str] = &["Ed448", "Ed448ph"];
 
 #[derive(Debug, Deserialize)]
 struct ErrorsFixture {
@@ -87,18 +83,12 @@ fn key_alg(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -> Option<
 }
 
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
-fn is_deferred_case(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -> bool {
-    key_alg(case, keys)
-        .as_deref()
-        .is_some_and(|alg| DEFERRED_ALGS.contains(&alg))
-}
-
-#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
 fn is_feature_disabled_case(case: &VectorCase, keys: &BTreeMap<String, Box<RawValue>>) -> bool {
     match key_alg(case, keys).as_deref() {
         Some("ES256" | "ES384" | "ES512") => cfg!(not(feature = "ecdsa")),
         Some("ES256k") => cfg!(not(feature = "es256k")),
         Some("Ed25519" | "Ed25519ph") => cfg!(not(feature = "ed25519")),
+        Some("Ed448" | "Ed448ph") => cfg!(not(feature = "ed448")),
         Some("BLS12-381") => cfg!(not(feature = "bls12-381")),
         Some("MLDSA65-Ed25519") => cfg!(not(feature = "mldsa")),
         _ => false,
@@ -188,24 +178,19 @@ fn run_case(
     }
 }
 
-/// Run all non-deferred, feature-enabled cases in `tests/fixtures/vectors.json`,
-/// returning `(passed, feature_skipped, deferred, failures)`.
+/// Run all feature-enabled cases in `tests/fixtures/vectors.json`, returning
+/// `(passed, feature_skipped, failures)`.
 #[cfg(all(feature = "ecdsa", feature = "ed25519"))]
-fn run_vectors() -> (usize, usize, usize, Vec<String>) {
+fn run_vectors() -> (usize, usize, Vec<String>) {
     let reg = coz_rs::Registry::standard();
     let fixture: VectorsFixture =
         serde_json::from_str(VECTORS_JSON).expect("vectors.json must parse");
 
     let mut passed = 0usize;
     let mut feature_skipped = 0usize;
-    let mut deferred = 0usize;
     let mut failures = Vec::new();
 
     for case in &fixture.cases {
-        if is_deferred_case(case, &fixture.keys) {
-            deferred += 1;
-            continue;
-        }
         if is_feature_disabled_case(case, &fixture.keys) {
             feature_skipped += 1;
             continue;
@@ -228,7 +213,7 @@ fn run_vectors() -> (usize, usize, usize, Vec<String>) {
         }
     }
 
-    (passed, feature_skipped, deferred, failures)
+    (passed, feature_skipped, failures)
 }
 
 #[test]
@@ -416,30 +401,28 @@ proptest! {
 fn vectors_json_conformance() {
     let fixture: VectorsFixture =
         serde_json::from_str(VECTORS_JSON).expect("vectors.json must parse");
-    let (passed, feature_skipped, deferred, failures) = run_vectors();
+    let (passed, feature_skipped, failures) = run_vectors();
     assert!(
         failures.is_empty(),
-        "Coz 1.0 conformance: {passed} passed, {feature_skipped} feature-skipped, {deferred} deferred, {} failed:\n{}",
+        "Coz 1.0 conformance: {passed} passed, {feature_skipped} feature-skipped, {} failed:\n{}",
         failures.len(),
         failures.join("\n")
     );
     // Pin exact counts so cases can never be silently skipped.
-    // Total 119 cases = 113 non-deferred (75 ES256 + 7 Ed25519 + 5 Ed25519ph +
-    //                   8 MLDSA65-Ed25519 + 7 BLS12-381 + 11 Meta)
-    //                 + 6 deferred (4 Ed448 + 2 Ed448ph).
-    assert_eq!(fixture.cases.len(), passed + feature_skipped + deferred);
-    assert_eq!(deferred, 6, "unexpected deferred vector count");
+    // Total 119 cases = 75 ES256 + 7 Ed25519 + 5 Ed25519ph + 4 Ed448
+    //                 + 2 Ed448ph + 8 MLDSA65-Ed25519 + 7 BLS12-381 + 11 Meta.
+    assert_eq!(fixture.cases.len(), passed + feature_skipped);
 
-    #[cfg(all(feature = "bls12-381", feature = "mldsa"))]
+    #[cfg(all(feature = "bls12-381", feature = "mldsa", feature = "ed448"))]
     {
         assert_eq!(feature_skipped, 0, "unexpected feature-skipped count");
-        assert_eq!(passed, 113, "unexpected passing vector count");
+        assert_eq!(passed, 119, "unexpected passing vector count");
     }
 
-    #[cfg(all(not(feature = "bls12-381"), feature = "mldsa"))]
+    #[cfg(all(not(feature = "bls12-381"), feature = "mldsa", feature = "ed448"))]
     {
         assert_eq!(feature_skipped, 7, "unexpected feature-skipped count");
-        assert_eq!(passed, 106, "unexpected passing vector count");
+        assert_eq!(passed, 112, "unexpected passing vector count");
     }
 }
 
@@ -472,7 +455,10 @@ mod key_lifecycle {
     #[test]
     fn verify_coz_hand_built_key_tmb() {
         let reg = Registry::standard();
-        for alg in ["ES256", "ES384", "ES512", "Ed25519"] {
+        let mut algs = vec!["ES256", "ES384", "ES512", "Ed25519"];
+        #[cfg(feature = "ed448")]
+        algs.extend_from_slice(&["Ed448", "Ed448ph"]);
+        for alg in algs {
             let a = Key::generate(alg, &reg).unwrap();
             let v = Key::generate(alg, &reg).unwrap();
 

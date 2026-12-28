@@ -140,7 +140,6 @@ impl SigningAlgorithm for ES256k {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
     use core::convert::Infallible;
 
     use rand_core::{TryCryptoRng, TryRng};
@@ -209,15 +208,15 @@ mod tests {
 
         // Zero private/public keys rejected with ErrorCode::Key.
         assert_eq!(
-            ES256k::check_private(&vec![0u8; 32]).unwrap_err().code(),
+            ES256k::check_private(&[0u8; 32]).unwrap_err().code(),
             ErrorCode::Key
         );
         assert_eq!(
-            ES256k::derive_public(&vec![0u8; 32]).unwrap_err().code(),
+            ES256k::derive_public(&[0u8; 32]).unwrap_err().code(),
             ErrorCode::Key
         );
         assert_eq!(
-            ES256k::check_public(&vec![0u8; 64]).unwrap_err().code(),
+            ES256k::check_public(&[0u8; 64]).unwrap_err().code(),
             ErrorCode::Key
         );
     }

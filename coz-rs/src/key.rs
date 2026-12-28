@@ -23,7 +23,7 @@ use rand_core::{CryptoRng, Rng};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::alg::{
     DynCryptoRng, DynHashAlg, DynSigAlg, DynSymAlg, HashAlgorithm, MIN_SYM_PRV_SIZE, Registry,
@@ -42,26 +42,49 @@ use crate::timestamp::Timestamp;
 const VALID_TEST_MSG: &[u8] =
     b"7AtyaCHO2BAG06z0W1tOQlZFWbhxGgqej4k9-HWP3DE-zshRbrE-69DIfgY704_FDYez7h_rEI1WQVKhv5Hd5Q";
 
-/// Deterministic zero RNG used *exclusively* in `#![no_std]` builds for
-/// [`Key::valid`]'s self-check over the fixed public constant `VALID_TEST_MSG`.
-/// Never used for key generation or user signing.
+/// Deterministic stateful non-zero RNG (SplitMix64 counter stream) used
+/// *exclusively* in `#![no_std]` builds for [`Key::valid`]'s self-check over
+/// the fixed public constant `VALID_TEST_MSG`. Never used for key generation
+/// or user signing.
 #[cfg(not(feature = "std"))]
-struct NoStdSelfTestRng;
+struct NoStdSelfTestRng {
+    state: u64,
+}
+
+#[cfg(not(feature = "std"))]
+impl NoStdSelfTestRng {
+    const fn new() -> Self {
+        Self {
+            state: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    fn next_word(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
 
 #[cfg(not(feature = "std"))]
 impl rand_core::TryRng for NoStdSelfTestRng {
     type Error = core::convert::Infallible;
 
     fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
-        Ok(0)
+        Ok(self.next_word() as u32)
     }
 
     fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
-        Ok(0)
+        Ok(self.next_word())
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Self::Error> {
-        dst.fill(0);
+        for chunk in dst.chunks_mut(8) {
+            let word = self.next_word().to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
         Ok(())
     }
 }
@@ -292,8 +315,13 @@ impl Serialize for Key {
             map.serialize_entry("alg", alg)?;
         }
         if let Some(ref prv) = self.prv {
-            let ne = NonEmptyB64::new((**prv).clone()).map_err(serde::ser::Error::custom)?;
-            map.serialize_entry("prv", &ne.encode())?;
+            if prv.is_empty() {
+                return Err(serde::ser::Error::custom(Error::Empty(
+                    "/prv: must not be empty".into(),
+                )));
+            }
+            let encoded = Zeroizing::new(b64::encode(prv));
+            map.serialize_entry("prv", encoded.as_str())?;
         }
         if let Some(now) = self.now {
             map.serialize_entry("now", &now)?;
@@ -396,7 +424,7 @@ impl Key {
         let members = raw::members(input)?;
         let mut key = Self::default();
 
-        for m in members {
+        for mut m in members {
             match m.name.as_str() {
                 "alg" => {
                     let s =
@@ -407,8 +435,10 @@ impl Key {
                     key.alg = Some(s);
                 },
                 "prv" => {
-                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
-                        .map_err(|e| with_pointer("/prv", e))?;
+                    let decoded = NonEmptyB64::decode_json_bytes(&m.value)
+                        .map_err(|e| with_pointer("/prv", e));
+                    m.value.zeroize();
+                    let ne = decoded?;
                     key.prv = Some(Zeroizing::new(ne.into_bytes()));
                 },
                 "now" => {
@@ -489,9 +519,12 @@ impl Key {
             raw::encode_json_string(alg, &mut out);
         }
         if let Some(ref prv) = self.prv {
-            let ne = NonEmptyB64::new((**prv).clone())?;
+            if prv.is_empty() {
+                return Err(Error::Empty("/prv: must not be empty".into()));
+            }
+            let encoded = Zeroizing::new(b64::encode(prv));
             write_key(&mut out, "prv");
-            raw::encode_json_string(&ne.encode(), &mut out);
+            raw::encode_json_string(encoded.as_str(), &mut out);
         }
         if let Some(now) = self.now {
             write_key(&mut out, "now");
@@ -634,7 +667,7 @@ impl Key {
         }
         #[cfg(not(feature = "std"))]
         {
-            let mut rng = NoStdSelfTestRng;
+            let mut rng = NoStdSelfTestRng::new();
             self.valid_with_rng(registry, &mut rng)
         }
     }
@@ -662,7 +695,7 @@ impl Key {
         }
         #[cfg(not(feature = "std"))]
         {
-            let mut rng = NoStdSelfTestRng;
+            let mut rng = NoStdSelfTestRng::new();
             self.consistent_with_rng(registry, &mut rng)
         }
     }

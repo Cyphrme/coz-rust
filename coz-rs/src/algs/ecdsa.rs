@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use p256::elliptic_curve::Generate;
 use rand_core::{CryptoRng, Rng};
+use zeroize::Zeroizing;
 
 use crate::alg::{AlgParams, HashAlgorithm, SigAlg, SigningAlgorithm};
 use crate::algs::hash::{Sha256, Sha384, Sha512};
@@ -28,7 +29,8 @@ macro_rules! impl_nist_ecdsa {
 
             fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
                 let sk = $curve::ecdsa::SigningKey::generate_from_rng(rng);
-                let prv = sk.to_bytes().to_vec();
+                let raw_prv = Zeroizing::new(sk.to_bytes());
+                let prv = raw_prv.to_vec();
                 let vk = $curve::ecdsa::VerifyingKey::from(&sk);
                 let point = vk.to_sec1_point(false);
                 let pub_bytes = point

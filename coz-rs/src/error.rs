@@ -257,18 +257,6 @@ pub enum Error {
     #[error("signing with a revoked key")]
     Revoked,
 
-    /// Signature verification failed (legacy pre-1.0 variant).
-    #[error("signature verification failed")]
-    SignatureVerification,
-
-    /// Invalid signature format or encoding.
-    #[error("invalid signature: {0}")]
-    InvalidSignature(String),
-
-    /// Missing required field (legacy pre-1.0 variant).
-    #[error("missing required field: {0}")]
-    MissingField(&'static str),
-
     /// Canonicalization or JSON syntax/UTF-8 error.
     #[error("canonicalization error: {0}")]
     Canonicalization(String),
@@ -301,14 +289,7 @@ impl Error {
             Self::DuplicateMember(_) => ErrorCode::Duplicate,
             Self::NotObject(_) => ErrorCode::NotObject,
             Self::MissingPay => ErrorCode::MissingPay,
-            Self::MissingField("pay") => ErrorCode::MissingPay,
-            Self::MissingField("alg") => ErrorCode::UnknownAlg,
-            Self::MissingField("pub" | "prv") => ErrorCode::Key,
-            Self::MissingField(_)
-            | Self::Base64(_)
-            | Self::Type(_)
-            | Self::InvalidSignature(_)
-            | Self::SignatureVerification => ErrorCode::Type,
+            Self::Base64(_) | Self::Type(_) => ErrorCode::Type,
             Self::Empty(_) => ErrorCode::Empty,
             Self::InvalidTimestamp(_) => ErrorCode::Timestamp,
             Self::UnknownAlg(_) => ErrorCode::UnknownAlg,

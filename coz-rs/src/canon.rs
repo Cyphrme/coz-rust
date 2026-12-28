@@ -13,8 +13,6 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "sha2")]
-use sha2::{Digest, Sha256};
 
 use crate::alg::{DynHashAlg, HashAlgorithm, Registry, SigningAlgorithm};
 use crate::b64::{self, NonEmptyB64};
@@ -317,12 +315,6 @@ pub fn canonical_hash_for_alg(
 pub fn czd_for_alg(cad: &Cad, sig: &[u8], alg: &str, registry: &Registry) -> Result<Czd> {
     let hash = resolve_hash_alg(registry, alg)?;
     gen_czd_with_hash(hash, cad.as_bytes(), sig)
-}
-
-/// Compute a hash using SHA-256 (for thumbprints).
-#[cfg(feature = "sha2")]
-pub fn hash_sha256(input: &[u8]) -> Vec<u8> {
-    Sha256::digest(input).to_vec()
 }
 
 // ============================================================================

@@ -125,6 +125,7 @@ pub use b64::{B64, NonEmptyB64};
 // Re-export crypto primitives for downstream crates
 pub use ::digest as digest_traits;
 pub use base64ct;
+pub use rand_core;
 pub use canon::{
     CZD_CANON, Cad, Czd, KEY_CANON, canon, canonical, canonical_hash, canonical_hash_for_alg,
     canonical_hash_with_hash, check_json_value, check_unique_members, compact_object, czd_for_alg,

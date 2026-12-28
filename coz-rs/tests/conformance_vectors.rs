@@ -1,5 +1,6 @@
 //! Coz 1.0 conformance harness backed by the verbatim `Cyphrme/Coz` fixtures
-//! (`tests/fixtures/errors.json` and `tests/fixtures/vectors.json`).
+//! (`tests/fixtures/errors.json` and `tests/fixtures/vectors.json`), plus
+//! Go `key_test.go` key lifecycle regression tests.
 //!
 //! - `errors_json_matches_error_code_enum` verifies all 16 canonical error
 //!   codes and descriptions match `errors.json` in exact order.
@@ -7,9 +8,10 @@
 //!   `NonEmptyB64` validation rules and round-trip invariants.
 //! - `vectors_json_schema_and_codes_valid` validates that `vectors.json` parses
 //!   cleanly and every referenced error code exists in [`ErrorCode`].
-//! - `vectors_json_conformance` executes all non-deferred `vectors.json` cases;
-//!   it is marked `#[ignore]` as the red conformance baseline until the Coz 1.0
-//!   wire parser and algorithm families land.
+//! - `vectors_json_conformance` executes every ES256, Ed25519, field-validation,
+//!   and Meta case in `vectors.json`, explicitly separating Layer 2 pending
+//!   algorithms (`Ed25519ph`, `BLS12-381`, `MLDSA65-Ed25519`) from permanently
+//!   deferred algorithms (`Ed448`, `Ed448ph`) and asserting exact pass counts.
 
 use std::collections::BTreeMap;
 
@@ -22,7 +24,12 @@ const ERRORS_JSON: &str = include_str!("fixtures/errors.json");
 const VECTORS_JSON: &str = include_str!("fixtures/vectors.json");
 
 /// Algorithms intentionally deferred from the initial Coz 1.0 Rust scope.
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
 const DEFERRED_ALGS: &[&str] = &["Ed448", "Ed448ph"];
+
+/// Algorithms scheduled for Layer 2 nodes (Ed25519ph, BLS12-381, MLDSA65-Ed25519).
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
+const PENDING_LAYER2_ALGS: &[&str] = &["Ed25519ph", "BLS12-381", "MLDSA65-Ed25519"];
 
 #[derive(Debug, Deserialize)]
 struct ErrorsFixture {
@@ -59,6 +66,7 @@ struct VectorCase {
 }
 
 /// Outcome produced by running one conformance vector case.
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
 #[derive(Debug, PartialEq, Eq)]
 struct CaseOutcome {
     want: String,
@@ -66,52 +74,130 @@ struct CaseOutcome {
     absent: Vec<String>,
 }
 
-fn is_deferred_case(case: &VectorCase, keys: &BTreeMap<String, Value>) -> bool {
-    if let Some(key_val) = keys.get(&case.key) {
-        if let Some(alg) = key_val.get("alg").and_then(Value::as_str) {
-            if DEFERRED_ALGS.contains(&alg) {
-                return true;
-            }
-        }
-    }
-    false
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
+fn key_alg<'a>(case: &VectorCase, keys: &'a BTreeMap<String, Value>) -> Option<&'a str> {
+    keys.get(&case.key)
+        .and_then(|v| v.get("alg"))
+        .and_then(Value::as_str)
 }
 
-/// Execute a single conformance vector case against `coz-rs`.
-///
-/// Wired to Coz 1.0 `Coz::from_json` / `Coz::meta` / `Key::verify_coz` in
-/// later milestones; currently returns an explicit unimplemented outcome so
-/// `vectors_json_conformance` demonstrates the red baseline.
-fn run_case(case: &VectorCase, _keys: &BTreeMap<String, Value>) -> CaseOutcome {
-    let _raw = if !case.coz_b64ut.is_empty() {
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
+fn is_deferred_case(case: &VectorCase, keys: &BTreeMap<String, Value>) -> bool {
+    key_alg(case, keys).is_some_and(|alg| DEFERRED_ALGS.contains(&alg))
+}
+
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
+fn is_pending_layer2_case(case: &VectorCase, keys: &BTreeMap<String, Value>) -> bool {
+    key_alg(case, keys).is_some_and(|alg| PENDING_LAYER2_ALGS.contains(&alg))
+}
+
+/// Execute a single conformance vector case against `coz-rs`, mirroring
+/// `Cyphrme/Coz/coz_test.go:vecRun`.
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
+fn run_case(
+    case: &VectorCase,
+    keys: &BTreeMap<String, Value>,
+    reg: &coz_rs::Registry,
+) -> CaseOutcome {
+    let raw = if !case.coz_b64ut.is_empty() {
         b64::decode(&case.coz_b64ut).expect("fixture coz_b64ut must decode")
     } else {
         case.coz.as_bytes().to_vec()
     };
 
-    CaseOutcome {
-        want: String::from("unimplemented"),
-        code: String::new(),
-        absent: Vec::new(),
+    let mut cz = match coz_rs::Coz::from_json_bytes(&raw, reg) {
+        Ok(c) => c,
+        Err(e) => {
+            return CaseOutcome {
+                want: String::from("error"),
+                code: String::from(e.code().as_str()),
+                absent: Vec::new(),
+            };
+        },
+    };
+
+    if case.op == "meta" {
+        if let Err(e) = cz.apply_meta(reg) {
+            return CaseOutcome {
+                want: String::from("error"),
+                code: String::from(e.code().as_str()),
+                absent: Vec::new(),
+            };
+        }
+        let mut absent = Vec::new();
+        if cz.czd.is_none() {
+            absent.push(String::from("czd"));
+        }
+        if cz.key.is_none() {
+            absent.push(String::from("key"));
+        }
+        if cz.sig.is_none() {
+            absent.push(String::from("sig"));
+        }
+        return CaseOutcome {
+            want: String::from("ok"),
+            code: String::new(),
+            absent,
+        };
+    }
+
+    let key_json = keys
+        .get(&case.key)
+        .expect("verify case key must exist in fixture");
+    let key_bytes = serde_json::to_vec(key_json).expect("fixture key must serialize");
+    let key = match coz_rs::Key::from_json_bytes(&key_bytes, reg) {
+        Ok(k) => k,
+        Err(e) => {
+            return CaseOutcome {
+                want: String::from("error"),
+                code: String::from(e.code().as_str()),
+                absent: Vec::new(),
+            };
+        },
+    };
+
+    match key.verify_coz(&cz, reg) {
+        Ok(true) => CaseOutcome {
+            want: String::from("valid"),
+            code: String::new(),
+            absent: Vec::new(),
+        },
+        Ok(false) => CaseOutcome {
+            want: String::from("invalid"),
+            code: String::new(),
+            absent: Vec::new(),
+        },
+        Err(e) => CaseOutcome {
+            want: String::from("error"),
+            code: String::from(e.code().as_str()),
+            absent: Vec::new(),
+        },
     }
 }
 
-/// Run all non-deferred cases in `tests/fixtures/vectors.json`, returning
-/// `(passed, skipped, failures)`.
-fn run_vectors() -> (usize, usize, Vec<String>) {
+/// Run all non-deferred, non-pending cases in `tests/fixtures/vectors.json`,
+/// returning `(passed, pending_layer2, deferred, failures)`.
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
+fn run_vectors() -> (usize, usize, usize, Vec<String>) {
+    let reg = coz_rs::Registry::standard();
     let fixture: VectorsFixture =
         serde_json::from_str(VECTORS_JSON).expect("vectors.json must parse");
 
     let mut passed = 0usize;
-    let mut skipped = 0usize;
+    let mut pending_layer2 = 0usize;
+    let mut deferred = 0usize;
     let mut failures = Vec::new();
 
     for case in &fixture.cases {
         if is_deferred_case(case, &fixture.keys) {
-            skipped += 1;
+            deferred += 1;
             continue;
         }
-        let got = run_case(case, &fixture.keys);
+        if is_pending_layer2_case(case, &fixture.keys) {
+            pending_layer2 += 1;
+            continue;
+        }
+        let got = run_case(case, &fixture.keys, &reg);
         if got.want == case.want && got.code == case.code && got.absent == case.absent {
             passed += 1;
         } else {
@@ -129,7 +215,7 @@ fn run_vectors() -> (usize, usize, Vec<String>) {
         }
     }
 
-    (passed, skipped, failures)
+    (passed, pending_layer2, deferred, failures)
 }
 
 #[test]
@@ -312,14 +398,648 @@ proptest! {
     }
 }
 
+#[cfg(all(feature = "ecdsa", feature = "ed25519"))]
 #[test]
-#[ignore = "red baseline: enabled in N1c/N2f"]
 fn vectors_json_conformance() {
-    let (passed, skipped, failures) = run_vectors();
+    let fixture: VectorsFixture =
+        serde_json::from_str(VECTORS_JSON).expect("vectors.json must parse");
+    let (passed, pending_layer2, deferred, failures) = run_vectors();
     assert!(
         failures.is_empty(),
-        "Coz 1.0 conformance: {passed} passed, {skipped} deferred/skipped, {} failed:\n{}",
+        "Coz 1.0 conformance: {passed} passed, {pending_layer2} pending Layer 2, {deferred} deferred, {} failed:\n{}",
         failures.len(),
         failures.join("\n")
     );
+    // Pin exact counts so cases can never be silently skipped.
+    // Total 119 cases = 93 passing (ES256 + Ed25519 + field validation + Meta)
+    //                 + 20 pending Layer 2 (7 BLS12-381 + 5 Ed25519ph + 8 MLDSA65-Ed25519)
+    //                 + 6 deferred (4 Ed448 + 2 Ed448ph).
+    assert_eq!(fixture.cases.len(), passed + pending_layer2 + deferred);
+    assert_eq!(passed, 93, "unexpected passing vector count");
+    assert_eq!(
+        pending_layer2, 20,
+        "unexpected pending Layer 2 vector count"
+    );
+    assert_eq!(deferred, 6, "unexpected deferred vector count");
+}
+
+// ============================================================================
+// Coz 1.0 Key Lifecycle Regression Tests (mirroring `Cyphrme/Coz/key_test.go`)
+// ============================================================================
+
+#[cfg(all(feature = "std", feature = "ecdsa", feature = "ed25519"))]
+mod key_lifecycle {
+    use coz_rs::{
+        AlgParams, Coz, ES256, ErrorCode, FamAlg, GenAlg, HashAlgorithm, HmacHashAlgorithm, Key,
+        Pay, REVOKE_PUB_MAX, Registry, SigningAlgorithm, SigningKey, SymmetricAlgorithm,
+        Thumbprint, Timestamp, b64,
+    };
+    use zeroize::Zeroizing;
+
+    const GOLDEN_PUB: &str =
+        "2nTOaFVm2QLxmUO_SjgyscVHBtvHEfo2rq65MvgNRjORojq39Haq9rXNxvXxwba_Xj0F5vZibJR3isBdOWbo5g";
+    const GOLDEN_PRV: &str = "bNstg4_H3m3SlROufwRSEgibLrBuRq9114OvdapcpVA";
+    const GOLDEN_TMB: &str = "U5XUZots-WmQYcQWmsO751Xk0yeVi9XUKWQ2mGz6Aqg";
+
+    fn golden_key(reg: &Registry) -> Key {
+        let json = format!(
+            r#"{{"alg":"ES256","prv":"{GOLDEN_PRV}","pub":"{GOLDEN_PUB}","tmb":"{GOLDEN_TMB}","tag":"golden"}}"#
+        );
+        Key::from_json_bytes(json.as_bytes(), reg).unwrap()
+    }
+
+    /// Mirrors `TestVerifyCozHandBuiltKeyTmb` across every implemented signing alg.
+    #[test]
+    fn verify_coz_hand_built_key_tmb() {
+        let reg = Registry::standard();
+        for alg in ["ES256", "ES384", "ES512", "Ed25519"] {
+            let a = Key::generate(alg, &reg).unwrap();
+            let v = Key::generate(alg, &reg).unwrap();
+
+            let a_tmb = a.tmb.as_ref().unwrap().to_b64();
+            let v_tmb = v.tmb.as_ref().unwrap().to_b64();
+
+            // Key labeled with V's `tmb` signs a `pay` claiming V's `tmb`.
+            let mut signer = a.clone();
+            signer.tmb = v.tmb.clone();
+
+            let cz_a = a
+                .sign_pay_json(
+                    format!(r#"{{"alg":"{alg}","msg":"hi","tmb":"{a_tmb}"}}"#).as_bytes(),
+                    &reg,
+                )
+                .unwrap();
+            let cz_v = signer
+                .sign_pay_json(
+                    format!(r#"{{"alg":"{alg}","msg":"hi","tmb":"{v_tmb}"}}"#).as_bytes(),
+                    &reg,
+                )
+                .unwrap();
+            let cz_n = a
+                .sign_pay_json(format!(r#"{{"alg":"{alg}","msg":"hi"}}"#).as_bytes(), &reg)
+                .unwrap();
+
+            let short_pub =
+                a.pub_key.as_ref().unwrap()[..a.pub_key.as_ref().unwrap().len() - 1].to_vec();
+
+            let cases: &[(&str, Key, &Coz, Result<bool, ErrorCode>)] = &[
+                (
+                    "honest key",
+                    Key {
+                        alg: a.alg.clone(),
+                        pub_key: a.pub_key.clone(),
+                        tmb: a.tmb.clone(),
+                        ..Key::default()
+                    },
+                    &cz_a,
+                    Ok(true),
+                ),
+                (
+                    "A pub with V tmb, pay tmb V",
+                    Key {
+                        alg: a.alg.clone(),
+                        pub_key: a.pub_key.clone(),
+                        tmb: v.tmb.clone(),
+                        ..Key::default()
+                    },
+                    &cz_v,
+                    Err(ErrorCode::TmbMismatch),
+                ),
+                (
+                    "A pub with V tmb, pay tmb A",
+                    Key {
+                        alg: a.alg.clone(),
+                        pub_key: a.pub_key.clone(),
+                        tmb: v.tmb.clone(),
+                        ..Key::default()
+                    },
+                    &cz_a,
+                    Err(ErrorCode::TmbMismatch),
+                ),
+                (
+                    "pub only, pay tmb A",
+                    Key {
+                        alg: a.alg.clone(),
+                        pub_key: a.pub_key.clone(),
+                        ..Key::default()
+                    },
+                    &cz_a,
+                    Ok(true),
+                ),
+                (
+                    "pub only, pay tmb V",
+                    Key {
+                        alg: a.alg.clone(),
+                        pub_key: a.pub_key.clone(),
+                        ..Key::default()
+                    },
+                    &cz_v,
+                    Err(ErrorCode::TmbMismatch),
+                ),
+                (
+                    "pub only, no pay tmb",
+                    Key {
+                        alg: a.alg.clone(),
+                        pub_key: a.pub_key.clone(),
+                        ..Key::default()
+                    },
+                    &cz_n,
+                    Ok(true),
+                ),
+                (
+                    "honest key, no pay tmb",
+                    Key {
+                        alg: a.alg.clone(),
+                        pub_key: a.pub_key.clone(),
+                        tmb: a.tmb.clone(),
+                        ..Key::default()
+                    },
+                    &cz_n,
+                    Ok(true),
+                ),
+                (
+                    "other key",
+                    Key {
+                        alg: v.alg.clone(),
+                        pub_key: v.pub_key.clone(),
+                        tmb: v.tmb.clone(),
+                        ..Key::default()
+                    },
+                    &cz_a,
+                    Err(ErrorCode::TmbMismatch),
+                ),
+                (
+                    "short pub",
+                    Key {
+                        alg: a.alg.clone(),
+                        pub_key: Some(short_pub),
+                        ..Key::default()
+                    },
+                    &cz_a,
+                    Err(ErrorCode::Key),
+                ),
+                (
+                    "empty pub",
+                    Key {
+                        alg: a.alg.clone(),
+                        tmb: a.tmb.clone(),
+                        ..Key::default()
+                    },
+                    &cz_a,
+                    Err(ErrorCode::Key),
+                ),
+            ];
+
+            for (name, key, cz, want) in cases {
+                let got = key.verify_coz(cz, &reg).map_err(|e| e.code());
+                assert_eq!(got, *want, "{alg} / {name}");
+            }
+        }
+    }
+
+    /// Mirrors `TestSignPayUnsetTmb` (Go PR #191): hand-built key without `tmb`
+    /// derives `tmb` from `pub` when checking `pay.tmb`.
+    #[test]
+    fn sign_pay_unset_tmb_pr191() {
+        let reg = Registry::standard();
+        let gk = golden_key(&reg);
+        let hand = Key {
+            alg: gk.alg.clone(),
+            prv: gk.prv.clone(),
+            pub_key: gk.pub_key.clone(),
+            ..Key::default()
+        };
+
+        let mut good_pay = Pay::new();
+        good_pay.tmb = gk.tmb.clone();
+        let coz = hand.sign_pay_raw(&good_pay, &reg).unwrap();
+        assert!(gk.verify_coz(&coz, &reg).unwrap());
+
+        let mut bad_pay = Pay::new();
+        bad_pay.tmb = Some(Thumbprint::from_bytes(b"bad".to_vec()));
+        assert_eq!(
+            hand.sign_pay_raw(&bad_pay, &reg).unwrap_err().code(),
+            ErrorCode::TmbMismatch
+        );
+    }
+
+    /// Mirrors `TestKeyStateOnError` and `TestKeyUnmarshalTopLevelNull`:
+    /// failed unmarshal, consistent, and revoke leave the receiver unchanged;
+    /// re-revoking an already revoked key succeeds and updates `rvk`.
+    #[test]
+    fn key_state_on_error_and_re_revoke() {
+        let reg = Registry::standard();
+        let gk = golden_key(&reg);
+        let zero_prv_b64 = b64::encode(&[0u8; 32]);
+
+        // Top-level null returns NOT_OBJECT and leaves receiver untouched.
+        for null_input in [b"null".as_slice(), b" null "] {
+            let mut k = Key {
+                tag: Some("keep".into()),
+                ..Key::default()
+            };
+            let err = k.unmarshal_into(null_input, &reg).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::NotObject);
+            assert_eq!(k.tag.as_deref(), Some("keep"));
+        }
+
+        // Unmarshal into existing key leaves it unchanged when Consistent fails.
+        let mut k = gk.clone();
+        let bad_json = format!(r#"{{"alg":"ES256","pub":"{GOLDEN_PUB}","prv":"{zero_prv_b64}"}}"#);
+        assert_eq!(
+            k.unmarshal_into(bad_json.as_bytes(), &reg)
+                .unwrap_err()
+                .code(),
+            ErrorCode::KeyInconsistent
+        );
+        assert_eq!(k.tag.as_deref(), Some("golden"));
+        assert_eq!(k.prv, gk.prv);
+
+        // Consistent on invalid `prv` (zero scalar) keeps `pub` and blames `prv`.
+        let mut k = gk.clone();
+        k.prv = Some(Zeroizing::new(vec![0u8; 32]));
+        let err = k.consistent(&reg).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::KeyInconsistent);
+        assert!(err.to_string().contains("invalid prv"), "err={err}");
+        assert_eq!(k.pub_key, gk.pub_key);
+
+        // Consistent on mismatched `prv` keeps `pub` and `tmb`.
+        let mut k = gk.clone();
+        let mut bad_d = gk.prv.as_deref().unwrap().clone();
+        bad_d[0] ^= 1;
+        k.prv = Some(Zeroizing::new(bad_d));
+        assert_eq!(
+            k.consistent(&reg).unwrap_err().code(),
+            ErrorCode::KeyInconsistent
+        );
+        assert_eq!(k.pub_key, gk.pub_key);
+        assert_eq!(k.tmb, gk.tmb);
+
+        // Consistent on mismatched `tmb` keeps original bad `tmb`.
+        let mut k = gk.clone();
+        let mut bad_tmb = gk.tmb.as_ref().unwrap().as_bytes().to_vec();
+        bad_tmb[0] ^= 1;
+        let expected_bad = bad_tmb.clone();
+        k.tmb = Some(Thumbprint::from_bytes(bad_tmb));
+        assert_eq!(
+            k.consistent(&reg).unwrap_err().code(),
+            ErrorCode::TmbMismatch
+        );
+        assert_eq!(k.tmb.as_ref().unwrap().as_bytes(), expected_bad.as_slice());
+
+        // Revoke on public-only key (no `prv`) fails and leaves `rvk` untouched.
+        let mut pub_only = Key {
+            alg: gk.alg.clone(),
+            pub_key: gk.pub_key.clone(),
+            rvk: Some(Timestamp::new(1).unwrap()),
+            ..Key::default()
+        };
+        assert_eq!(pub_only.revoke(&reg).unwrap_err().code(), ErrorCode::Key);
+        assert_eq!(pub_only.rvk, Some(Timestamp::new(1).unwrap()));
+
+        // Revoke works on an already revoked key and updates `rvk` to new revoke `now`.
+        let mut revoked = gk.clone();
+        revoked.rvk = Some(Timestamp::new(1).unwrap());
+        let rvk_coz = revoked.revoke(&reg).unwrap();
+        assert!(revoked.is_revoked());
+        assert_ne!(revoked.rvk, Some(Timestamp::new(1).unwrap()));
+        assert!(gk.verify_coz(&rvk_coz, &reg).unwrap());
+    }
+
+    /// Mirrors `TestSignUnknownAlg`.
+    #[test]
+    fn sign_unknown_alg() {
+        let reg = Registry::standard();
+        let k = Key {
+            alg: Some("BOGUS".into()),
+            prv: Some(Zeroizing::new(vec![0u8; 32])),
+            ..Key::default()
+        };
+        assert_eq!(
+            k.sign(b"abc", &reg).unwrap_err().code(),
+            ErrorCode::UnknownAlg
+        );
+    }
+
+    /// Revoked keys refuse all signing operations with `ErrorCode::Revoked`
+    /// (both wire `Key` and typed `SigningKey<A>`).
+    #[test]
+    fn revoked_key_refuses_signing() {
+        let reg = Registry::standard();
+        let mut wire = Key::generate("ES256", &reg).unwrap();
+        let rvk_coz = wire.revoke(&reg).unwrap();
+        assert!(wire.is_revoked());
+        assert!(wire.verify_coz(&rvk_coz, &reg).unwrap());
+
+        let mut pay = Pay::new();
+        pay.msg = Some("nope".into());
+        pay.now = Some(1_623_132_000);
+        assert_eq!(
+            wire.sign_pay(&mut pay, &reg).unwrap_err().code(),
+            ErrorCode::Revoked
+        );
+        // `pay.now` was not mutated on error.
+        assert_eq!(pay.now, Some(1_623_132_000));
+        assert_eq!(
+            wire.sign_pay_raw(&pay, &reg).unwrap_err().code(),
+            ErrorCode::Revoked
+        );
+        assert_eq!(
+            wire.sign_pay_json(br#"{"msg":"nope"}"#, &reg)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Revoked
+        );
+        let mut coz = pay.to_coz().unwrap();
+        assert_eq!(
+            wire.sign_coz(&mut coz, &reg).unwrap_err().code(),
+            ErrorCode::Revoked
+        );
+
+        // Typed SigningKey<ES256> also blocks signing after revocation.
+        let mut sk = SigningKey::<ES256>::generate().unwrap();
+        let typed_rvk = sk.revoke().unwrap();
+        assert!(sk.is_revoked());
+        assert!(sk.verifying_key().verify_coz(&typed_rvk).unwrap());
+        assert_eq!(sk.sign(b"cad").unwrap_err().code(), ErrorCode::Revoked);
+        assert_eq!(
+            sk.sign_pay_raw(&pay).unwrap_err().code(),
+            ErrorCode::Revoked
+        );
+        assert_eq!(
+            sk.sign_pay(&mut pay).unwrap_err().code(),
+            ErrorCode::Revoked
+        );
+    }
+
+    /// `sign_pay`, `sign_pay_json`, and `sign_coz` update non-zero `now`,
+    /// leave `now == None` / `Some(0)` untouched, and `sign_pay_raw` never
+    /// modifies `now`.
+    #[test]
+    fn sign_pay_now_update_semantics() {
+        let reg = Registry::standard();
+        let key = Key::generate("ES256", &reg).unwrap();
+
+        // sign_pay_raw keeps fixed non-zero `now`.
+        let mut raw_pay = Pay::new();
+        raw_pay.now = Some(1_623_132_000);
+        let cz_raw = key.sign_pay_raw(&raw_pay, &reg).unwrap();
+        let parsed_raw = Pay::from_json_bytes(cz_raw.pay.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_raw.now, Some(1_623_132_000));
+        assert!(key.verify_coz(&cz_raw, &reg).unwrap());
+
+        // sign_pay updates non-zero `now` to current time.
+        let mut mut_pay = Pay::new();
+        mut_pay.now = Some(1);
+        let cz_mut = key.sign_pay(&mut mut_pay, &reg).unwrap();
+        assert!(mut_pay.now.unwrap() > 1_623_132_000);
+        let parsed_mut = Pay::from_json_bytes(cz_mut.pay.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_mut.now, mut_pay.now);
+        assert!(key.verify_coz(&cz_mut, &reg).unwrap());
+
+        // sign_pay leaves `now == 0` untouched.
+        let mut zero_pay = Pay::new();
+        zero_pay.now = Some(0);
+        let cz_zero = key.sign_pay(&mut zero_pay, &reg).unwrap();
+        assert_eq!(zero_pay.now, Some(0));
+        assert_eq!(
+            Pay::from_json_bytes(cz_zero.pay.as_deref().unwrap())
+                .unwrap()
+                .now,
+            Some(0)
+        );
+
+        // sign_pay_json updates non-zero `now` while preserving raw custom value spellings.
+        let cz_json = key
+            .sign_pay_json(br#"{"now":1,"f":1.0,"e":1e2,"s":"<&>"}"#, &reg)
+            .unwrap();
+        let pay_str = std::str::from_utf8(cz_json.pay.as_deref().unwrap()).unwrap();
+        assert!(pay_str.contains(r#""f":1.0"#));
+        assert!(pay_str.contains(r#""e":1e2"#));
+        assert!(pay_str.contains(r#""s":"<&>""#));
+        assert!(
+            Pay::from_json_bytes(pay_str.as_bytes())
+                .unwrap()
+                .now
+                .unwrap()
+                > 1_623_132_000
+        );
+        assert!(key.verify_coz(&cz_json, &reg).unwrap());
+
+        // sign_coz updates `coz.pay` when `now` is non-zero and populates `coz.sig`.
+        let mut cz = Coz {
+            pay: Some(br#"{"now":1,"msg":"hi"}"#.to_vec()),
+            ..Coz::default()
+        };
+        key.sign_coz(&mut cz, &reg).unwrap();
+        assert!(cz.sig.is_some());
+        assert!(
+            Pay::from_json_bytes(cz.pay.as_deref().unwrap())
+                .unwrap()
+                .now
+                .unwrap()
+                > 1_623_132_000
+        );
+        assert!(key.verify_coz(&cz, &reg).unwrap());
+
+        // Missing pay in sign_coz / verify_coz -> MISSING_PAY; null pay -> NOT_OBJECT.
+        let mut empty_coz = Coz::default();
+        assert_eq!(
+            key.sign_coz(&mut empty_coz, &reg).unwrap_err().code(),
+            ErrorCode::MissingPay
+        );
+        assert_eq!(
+            key.verify_coz(&empty_coz, &reg).unwrap_err().code(),
+            ErrorCode::MissingPay
+        );
+        let null_pay_coz = Coz {
+            pay: Some(b"null".to_vec()),
+            sig: cz.sig.clone(),
+            ..Coz::default()
+        };
+        assert_eq!(
+            key.verify_coz(&null_pay_coz, &reg).unwrap_err().code(),
+            ErrorCode::NotObject
+        );
+    }
+
+    /// Custom large-pub asymmetric algorithm (> 132 B `REVOKE_PUB_MAX`) and
+    /// custom symmetric algorithm to test every branch of `revoke()` /
+    /// `revoke_with_key()` and symmetric key lifecycle.
+    struct TestHash;
+    impl HashAlgorithm for TestHash {
+        const PARAMS: AlgParams = AlgParams::hash(
+            "TEST-LIFE-HSH",
+            GenAlg::Custom("TEST"),
+            FamAlg::Custom("TEST"),
+            32,
+        );
+
+        fn hash(data: &[u8]) -> Vec<u8> {
+            coz_rs::Sha256::hash(data)
+        }
+    }
+    impl HmacHashAlgorithm for TestHash {
+        fn hmac(key: &[u8], data: &[u8]) -> coz_rs::Result<Vec<u8>> {
+            let mut k = [0u8; 64];
+            if key.len() > 64 {
+                let h = coz_rs::Sha256::hash(key);
+                k[..h.len()].copy_from_slice(&h);
+            } else {
+                k[..key.len()].copy_from_slice(key);
+            }
+            let mut inner = Vec::with_capacity(64 + data.len());
+            for b in k {
+                inner.push(b ^ 0x36);
+            }
+            inner.extend_from_slice(data);
+            let inner_hash = coz_rs::Sha256::hash(&inner);
+            let mut outer = Vec::with_capacity(64 + inner_hash.len());
+            for b in k {
+                outer.push(b ^ 0x5c);
+            }
+            outer.extend_from_slice(&inner_hash);
+            Ok(coz_rs::Sha256::hash(&outer))
+        }
+    }
+
+    struct LargePubAlg;
+    impl SigningAlgorithm for LargePubAlg {
+        const PARAMS: AlgParams = AlgParams::signing(
+            "TEST-LARGE-PUB",
+            GenAlg::Custom("TEST"),
+            FamAlg::Custom("TEST"),
+            None,
+            "TEST-LIFE-HSH",
+            32,
+            200, // > REVOKE_PUB_MAX (132)
+            32,
+            32,
+        );
+
+        type Hash = TestHash;
+
+        fn generate<R: rand_core::Rng + rand_core::CryptoRng>(
+            rng: &mut R,
+        ) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
+            let mut prv = vec![0u8; 32];
+            rng.fill_bytes(&mut prv);
+            let pub_k = Self::derive_public(&prv)?;
+            Ok((prv, pub_k))
+        }
+
+        fn derive_public(prv: &[u8]) -> coz_rs::Result<Vec<u8>> {
+            let mut pub_k = Vec::with_capacity(200);
+            for i in 0..200usize {
+                pub_k.push(prv[i % prv.len()] ^ (i as u8));
+            }
+            Ok(pub_k)
+        }
+
+        fn sign_with_rng<R: rand_core::Rng + rand_core::CryptoRng>(
+            prv: &[u8],
+            cad: &[u8],
+            _rng: &mut R,
+        ) -> coz_rs::Result<Vec<u8>> {
+            TestHash::hmac(prv, cad)
+        }
+
+        fn verify(pub_key: &[u8], cad: &[u8], sig: &[u8]) -> bool {
+            if pub_key.len() != 200 {
+                return false;
+            }
+            let prv: Vec<u8> = pub_key[..32]
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ (i as u8))
+                .collect();
+            TestHash::hmac(&prv, cad).map(|s| s == sig).unwrap_or(false)
+        }
+    }
+
+    struct TestSymAlg;
+    impl SymmetricAlgorithm for TestSymAlg {
+        const PARAMS: AlgParams = AlgParams::symmetric(
+            "TEST-HMAC-256",
+            GenAlg::Hmac,
+            FamAlg::Symmetric,
+            "TEST-LIFE-HSH",
+            32,
+            32,
+            32,
+        );
+
+        type Hash = TestHash;
+
+        fn sign(prv: &[u8], cad: &[u8]) -> coz_rs::Result<Vec<u8>> {
+            TestHash::hmac(prv, cad)
+        }
+
+        fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
+            TestHash::hmac(prv, cad).map(|s| s == sig).unwrap_or(false)
+        }
+    }
+
+    #[test]
+    fn revoke_pub_in_pay_threshold_and_revoke_with_key_and_symmetric() {
+        let mut reg = Registry::standard();
+        reg.register_hmac_hash::<TestHash>().unwrap();
+        reg.register_sig::<LargePubAlg>().unwrap();
+        reg.register_sym::<TestSymAlg>().unwrap();
+
+        // 1. Classical ES512 (pub == 132 == REVOKE_PUB_MAX) embeds `pub` in `pay`.
+        assert_eq!(REVOKE_PUB_MAX, 132);
+        let mut es512 = Key::generate("ES512", &reg).unwrap();
+        assert_eq!(es512.pub_key.as_ref().unwrap().len(), REVOKE_PUB_MAX);
+        let es512_rvk = es512.revoke_with_key(&reg).unwrap();
+        let es512_pay = Pay::from_json_bytes(es512_rvk.pay.as_deref().unwrap()).unwrap();
+        assert!(es512_pay.has_custom("pub"), "ES512 (132B) must embed pub");
+        let embedded = es512_rvk.key.as_ref().unwrap();
+        assert_eq!(embedded.alg.as_deref(), Some("ES512"));
+        assert_eq!(embedded.pub_key, es512.pub_key);
+        assert_eq!(embedded.tmb, es512.tmb);
+        assert!(embedded.prv.is_none());
+        assert!(embedded.rvk.is_none());
+        assert!(embedded.verify_coz(&es512_rvk, &reg).unwrap());
+
+        // 2. Large-pub key (200B > 132B) omits `pub` from `pay`, attaches public-only `coz.key`.
+        let mut large = Key::generate("TEST-LARGE-PUB", &reg).unwrap();
+        let large_rvk = large.revoke_with_key(&reg).unwrap();
+        let large_pay = Pay::from_json_bytes(large_rvk.pay.as_deref().unwrap()).unwrap();
+        assert!(
+            !large_pay.has_custom("pub"),
+            "large pub (>132B) must omit pub from pay"
+        );
+        let large_embedded = large_rvk.key.as_ref().unwrap();
+        assert_eq!(large_embedded.pub_key, large.pub_key);
+        assert!(large_embedded.prv.is_none());
+        assert!(large_embedded.rvk.is_none());
+        assert!(large_embedded.verify_coz(&large_rvk, &reg).unwrap());
+
+        // 3. Symmetric key lifecycle: HMAC thumbprint, pub forbidden, revoke omits `pub` & `prv`.
+        let mut sym = Key::generate("TEST-HMAC-256", &reg).unwrap();
+        assert!(sym.pub_key.is_none());
+        assert_eq!(sym.tmb.as_ref().unwrap().as_bytes().len(), 32);
+
+        // Symmetric key with `pub` set fails Consistent with KEY.
+        let mut bad_sym = sym.clone();
+        bad_sym.pub_key = Some(vec![1u8; 32]);
+        assert_eq!(bad_sym.consistent(&reg).unwrap_err().code(), ErrorCode::Key);
+
+        let sym_coz = sym
+            .sign_pay_json(br#"{"alg":"TEST-HMAC-256","msg":"sym"}"#, &reg)
+            .unwrap();
+        assert!(sym.verify_coz(&sym_coz, &reg).unwrap());
+
+        let sym_rvk = sym.revoke_with_key(&reg).unwrap();
+        let sym_pay = Pay::from_json_bytes(sym_rvk.pay.as_deref().unwrap()).unwrap();
+        assert!(!sym_pay.has_custom("pub"));
+        let sym_embedded = sym_rvk.key.as_ref().unwrap();
+        assert_eq!(sym_embedded.alg.as_deref(), Some("TEST-HMAC-256"));
+        assert!(sym_embedded.pub_key.is_none());
+        assert!(sym_embedded.prv.is_none());
+        assert!(sym_embedded.rvk.is_none());
+        assert_eq!(sym_embedded.tmb, sym.tmb);
+        assert!(sym.verify_coz(&sym_rvk, &reg).unwrap());
+    }
 }

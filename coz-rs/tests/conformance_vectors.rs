@@ -49,6 +49,7 @@ struct VectorsFixture {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(all(feature = "ecdsa", feature = "ed25519")), allow(dead_code))]
 struct VectorCase {
     name: String,
     op: String,

@@ -180,6 +180,8 @@ pub(crate) fn decode_json_string_array(raw: &[u8]) -> Result<Vec<String>> {
         Some(b'[') => {
             sc.i += 1;
             let mut out = Vec::new();
+            let mut first_type_err: Option<Error> = None;
+            let mut elem_idx = 0usize;
             sc.ws();
             if sc.peek() == Some(b']') {
                 sc.i += 1;
@@ -195,15 +197,21 @@ pub(crate) fn decode_json_string_array(raw: &[u8]) -> Result<Vec<String>> {
                     Some(b'"') => {
                         let (_, decoded) = sc.scan_string(true)?;
                         let elem = decoded.ok_or_else(|| bad("internal string decode failure"))?;
-                        out.push(elem);
+                        if first_type_err.is_none() {
+                            out.push(elem);
+                        }
                     },
                     Some(_) => {
                         let mut discard = Vec::new();
-                        sc.value(&mut discard, 1)?;
-                        return Err(Error::Type(format!("/{}: must be a string", out.len())));
+                        sc.value(&mut discard, 2)?;
+                        if first_type_err.is_none() {
+                            first_type_err =
+                                Some(Error::Type(format!("/{elem_idx}: must be a string")));
+                        }
                     },
                     None => return Err(bad("unterminated array")),
                 }
+                elem_idx += 1;
                 sc.ws();
                 match sc.peek() {
                     Some(b',') => sc.i += 1,
@@ -217,6 +225,9 @@ pub(crate) fn decode_json_string_array(raw: &[u8]) -> Result<Vec<String>> {
             sc.ws();
             if sc.i != raw.len() {
                 return Err(bad("invalid data after array value"));
+            }
+            if let Some(err) = first_type_err {
+                return Err(err);
             }
             Ok(out)
         },
@@ -816,6 +827,23 @@ mod tests {
                 ErrorCode::Type
             );
         }
+        // Syntax, trailing tokens, and nested duplicates after a non-string element are not masked.
+        assert_eq!(
+            decode_json_string_array(br#"["alg",5"#).unwrap_err().code(),
+            ErrorCode::Json
+        );
+        assert_eq!(
+            decode_json_string_array(br#"["alg",5] 1"#)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Json
+        );
+        assert_eq!(
+            decode_json_string_array(br#"["alg",5,{"a":1,"a":2}]"#)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Duplicate
+        );
     }
 
     #[test]

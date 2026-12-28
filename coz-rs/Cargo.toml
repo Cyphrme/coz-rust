@@ -69,8 +69,8 @@ zeroize   = { version = "1.9", default-features = false, features = ["alloc", "d
 blake3 = { version = "1.8", default-features = false, optional = true }
 hmac   = { version = "0.13", default-features = false, optional = true }
 sha2   = { version = "0.11", default-features = false, optional = true }
-sha3   = { version = "0.12", default-features = false, optional = true }
-shake  = { version = "0.1", default-features = false, optional = true }
+sha3   = { version = "0.12", default-features = false, features = ["zeroize"], optional = true }
+shake  = { version = "0.1", default-features = false, features = ["zeroize"], optional = true }
 
 # ECDSA curves
 ecdsa = { version = "0.17", default-features = false, features = ["alloc", "digest"], optional = true }

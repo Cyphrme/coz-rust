@@ -6,13 +6,14 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 
+use coz_rs::algs::ed25519::Ed25519;
 use coz_rs::algs::hash::{Sha256, Sha512};
 use coz_rs::algs::mldsa::Mldsa65Ed25519;
 use coz_rs::{
     Coz, ErrorCode, HashAlgorithm, Key, Pay, Registry, SigningAlgorithm, SigningKey, Timestamp, b64,
 };
 use digest::Digest;
-use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
+use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed, Signature};
 use rand_core::{TryCryptoRng, TryRng};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -623,6 +624,40 @@ fn adversarial_rejection_and_length_checks() {
     off_curve_ed_pub[MLDSA_PUB_SIZE] = 2; // y = 2 is off-curve for Ed25519
     assert!(Mldsa65Ed25519::check_public(&off_curve_ed_pub).is_ok());
     assert!(!Mldsa65Ed25519::verify(&off_curve_ed_pub, &cad, &sig));
+
+    // Cases with a VALID Ed25519 public key and VALID Ed25519 signature over M'
+    // so verify does not short-circuit and reaches ML-DSA key/sig decoding.
+    assert!(Ed25519::verify(
+        &pub_key[MLDSA_PUB_SIZE..],
+        &m_prime,
+        &sig[MLDSA_SIG_SIZE..]
+    ));
+
+    // 1. All-0xff ML-DSA pub with valid Ed25519 pub + valid Ed25519 sig.
+    let mut bad_mldsa_pub = pub_key.to_vec();
+    bad_mldsa_pub[..MLDSA_PUB_SIZE].fill(0xff);
+    assert!(Mldsa65Ed25519::check_public(&bad_mldsa_pub).is_ok());
+    assert!(!Mldsa65Ed25519::verify(&bad_mldsa_pub, &cad, &sig));
+
+    // 2. All-0xff ML-DSA sig with valid Ed25519 sig -> Signature::try_from fails.
+    let mut all_ff_mldsa_sig = sig.clone();
+    all_ff_mldsa_sig[..MLDSA_SIG_SIZE].fill(0xff);
+    assert!(Signature::<MlDsa65>::try_from(&all_ff_mldsa_sig[..MLDSA_SIG_SIZE]).is_err());
+    assert!(!Mldsa65Ed25519::verify(pub_key, &cad, &all_ff_mldsa_sig));
+
+    // 3. Corrupted ML-DSA hint cut (> Omega = 55) with valid Ed25519 sig.
+    let mut bad_hint_cut = sig.clone();
+    bad_hint_cut[MLDSA_SIG_SIZE - 1] = 56;
+    assert!(Signature::<MlDsa65>::try_from(&bad_hint_cut[..MLDSA_SIG_SIZE]).is_err());
+    assert!(!Mldsa65Ed25519::verify(pub_key, &cad, &bad_hint_cut));
+
+    // 4. Non-zero ML-DSA hint padding after max_cut with valid Ed25519 sig.
+    // Hint layout in ML-DSA-65: 55 index bytes (3248..3303) + 6 cut bytes (3303..3309).
+    let mut bad_hint_pad = sig.clone();
+    bad_hint_pad[MLDSA_SIG_SIZE - 6..MLDSA_SIG_SIZE].fill(0); // max_cut = 0
+    bad_hint_pad[MLDSA_SIG_SIZE - 61] = 1; // non-zero padding in indices[0..]
+    assert!(Signature::<MlDsa65>::try_from(&bad_hint_pad[..MLDSA_SIG_SIZE]).is_err());
+    assert!(!Mldsa65Ed25519::verify(pub_key, &cad, &bad_hint_pad));
 }
 
 /// Mirrors `Cyphrme/Coz/mldsa_test.go:TestMLDSARevoke` for both wire `Key` and

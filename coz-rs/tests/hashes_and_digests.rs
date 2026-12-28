@@ -18,8 +18,8 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-#[cfg(any(feature = "sha2", feature = "sha3", feature = "blake3"))]
 fn enabled_hash_algs() -> Vec<HashAlg> {
+    #[allow(unused_mut)]
     let mut out = Vec::new();
     #[cfg(feature = "sha2")]
     out.extend_from_slice(&[
@@ -318,20 +318,9 @@ fn hmac_matches_go_crypto_hmac_vectors() {
 fn standard_registry_matches_active_features() {
     let reg = Registry::standard();
 
+    let enabled = enabled_hash_algs();
     for alg in HashAlg::ALL {
-        let feature_enabled = match alg {
-            HashAlg::Sha224 | HashAlg::Sha256 | HashAlg::Sha384 | HashAlg::Sha512 => {
-                cfg!(feature = "sha2")
-            },
-            HashAlg::Sha3_224
-            | HashAlg::Sha3_256
-            | HashAlg::Sha3_384
-            | HashAlg::Sha3_512
-            | HashAlg::Shake128
-            | HashAlg::Shake256 => cfg!(feature = "sha3"),
-            HashAlg::Blake3 => cfg!(feature = "blake3"),
-            _ => false,
-        };
+        let feature_enabled = enabled.contains(&alg);
 
         if feature_enabled {
             let entry = reg

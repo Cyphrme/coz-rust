@@ -443,6 +443,37 @@ pub fn deserialize<'de, D: Deserializer<'de>>(
     B64::deserialize(deserializer).map(B64::into_bytes)
 }
 
+/// Serde field helper enforcing non-empty canonical `b64ut` (`NonEmptyB64`).
+///
+/// Rejects empty `""` on deserialization (and empty byte slices on
+/// serialization) with [`ErrorCode::Empty`](crate::ErrorCode::Empty).
+pub(crate) mod non_empty {
+    use alloc::vec::Vec;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::{NonEmptyB64, encode};
+    use crate::error::Error;
+
+    pub fn serialize<S: Serializer>(
+        bytes: &[u8],
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        if bytes.is_empty() {
+            return Err(serde::ser::Error::custom(Error::Empty(
+                "b64ut field must not be empty".into(),
+            )));
+        }
+        serializer.serialize_str(&encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Vec<u8>, D::Error> {
+        NonEmptyB64::deserialize(deserializer).map(NonEmptyB64::into_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;

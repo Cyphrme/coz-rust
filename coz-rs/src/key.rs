@@ -104,7 +104,7 @@ impl rand_core::TryCryptoRng for NoStdSelfTestRng {}
 /// algorithm's partner hash.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[must_use = "thumbprints are unique key identifiers and should not be discarded"]
-pub struct Thumbprint(#[serde(with = "crate::b64")] Vec<u8>);
+pub struct Thumbprint(#[serde(with = "crate::b64::non_empty")] Vec<u8>);
 
 impl Thumbprint {
     /// Create a thumbprint from raw digest bytes.
@@ -1698,6 +1698,28 @@ impl<A: SigningAlgorithm> SigningKey<A> {
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+#[cfg(test)]
+mod thumbprint_serde_tests {
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    use super::*;
+
+    #[test]
+    fn thumbprint_serde_rejects_empty() {
+        let err = serde_json::from_str::<Thumbprint>(r#""""#).unwrap_err();
+        assert!(
+            err.to_string().contains("empty"),
+            "unexpected Thumbprint error: {err}"
+        );
+        assert!(serde_json::to_string(&Thumbprint::from_bytes(vec![])).is_err());
+
+        let tmb: Thumbprint = serde_json::from_str(r#""AA""#).unwrap();
+        assert_eq!(tmb.as_bytes(), &[0]);
+        assert_eq!(serde_json::to_string(&tmb).unwrap(), r#""AA""#);
+    }
+}
 
 #[cfg(all(test, feature = "std", feature = "ecdsa", feature = "ed25519"))]
 mod tests {

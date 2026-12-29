@@ -62,6 +62,7 @@ digest    = { version = "0.11", default-features = false, features = ["alloc", "
 getrandom = { version = "0.4", default-features = false, features = ["sys_rng"], optional = true }
 rand_core = { version = "0.10", default-features = false }
 signature = { version = "3.0", default-features = false, features = ["alloc"] }
+subtle    = { version = "2", default-features = false }
 thiserror = { version = "2", default-features = false }
 zeroize   = { version = "1.9", default-features = false, features = ["alloc", "derive"] }
 

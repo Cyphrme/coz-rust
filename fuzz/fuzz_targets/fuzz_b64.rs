@@ -22,10 +22,12 @@ fuzz_target!(|data: &[u8]| {
         },
         Err(err) => {
             assert_valid_error_code(&err);
-            assert_eq!(
-                err.code(),
-                ErrorCode::Type,
-                "B64 JSON error must map to ErrorCode::Type: {err}"
+            assert!(
+                matches!(
+                    err.code(),
+                    ErrorCode::Type | ErrorCode::Json | ErrorCode::Duplicate
+                ),
+                "B64 JSON error must map to Type, Json, or Duplicate: {err}"
             );
         },
     }
@@ -42,8 +44,11 @@ fuzz_target!(|data: &[u8]| {
         Err(err) => {
             assert_valid_error_code(&err);
             assert!(
-                matches!(err.code(), ErrorCode::Type | ErrorCode::Empty),
-                "NonEmptyB64 JSON error must map to Type or Empty: {err}"
+                matches!(
+                    err.code(),
+                    ErrorCode::Type | ErrorCode::Empty | ErrorCode::Json | ErrorCode::Duplicate
+                ),
+                "NonEmptyB64 JSON error must map to Type, Empty, Json, or Duplicate: {err}"
             );
         },
     }

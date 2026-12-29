@@ -1009,8 +1009,10 @@ impl Key {
 
         // 9. Check `coz.czd` if given.
         if let Some(ref given_czd) = coz.czd {
-            let sig_bytes = coz.sig.as_ref().map_or(&[][..], NonEmptyB64::as_bytes);
-            let expected_czd = gen_czd_with_hash(hash, &cad, sig_bytes)?;
+            let Some(sig) = coz.sig.as_ref() else {
+                return Err(Error::CzdMismatch);
+            };
+            let expected_czd = gen_czd_with_hash(hash, &cad, sig.as_bytes())?;
             if given_czd.as_bytes() != expected_czd.as_bytes() {
                 return Err(Error::CzdMismatch);
             }
@@ -1421,9 +1423,11 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
             }
         }
         if let Some(ref given_czd) = coz.czd {
-            let sig_bytes = coz.sig.as_ref().map_or(&[][..], NonEmptyB64::as_bytes);
+            let Some(sig) = coz.sig.as_ref() else {
+                return Err(Error::CzdMismatch);
+            };
             let cad_b64 = b64::encode(&cad);
-            let sig_b64 = b64::encode(sig_bytes);
+            let sig_b64 = sig.encode();
             let mut buf = Vec::with_capacity(20 + cad_b64.len() + sig_b64.len());
             buf.extend_from_slice(br#"{"cad":""#);
             buf.extend_from_slice(cad_b64.as_bytes());

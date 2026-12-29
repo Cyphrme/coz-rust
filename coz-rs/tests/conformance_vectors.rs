@@ -298,8 +298,6 @@ fn timestamp_and_b64_conformance() {
         "1.0",
         "1.5",
         "1e2",
-        "01",
-        "+1",
         "9007199254740992",
         "null",
         r#""1623132000""#,
@@ -311,6 +309,14 @@ fn timestamp_and_b64_conformance() {
         assert!(
             serde_json::from_str::<Timestamp>(bad_ts).is_err(),
             "serde_json must reject timestamp {bad_ts}"
+        );
+    }
+    for bad_json_ts in ["01", "+1", "nope", ""] {
+        let err = Timestamp::parse_json_bytes(bad_json_ts.as_bytes()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Json, "bad_json_ts={bad_json_ts}");
+        assert!(
+            serde_json::from_str::<Timestamp>(bad_json_ts).is_err(),
+            "serde_json must reject invalid JSON timestamp {bad_json_ts}"
         );
     }
 

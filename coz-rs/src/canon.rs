@@ -5,7 +5,7 @@
 //! JSON values ([`check_json_value`], [`check_unique_members`]), and computing
 //! canonical digests ([`Cad`]) and Coz digests ([`Czd`]).
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -36,6 +36,11 @@ pub const CZD_CANON: &[&str] = &["cad", "sig"];
 /// Canonical digest of the payload (`cad`).
 ///
 /// This is the hash of the canonical JSON form of `pay`.
+///
+/// Note that `serde::Deserialize` delegates to [`NonEmptyB64`], where JSON
+/// deserializers unescape string escapes such as `\u0041` before visiting
+/// `&str`. Wire-level Coz parsing via [`Coz::from_json_bytes`](crate::Coz::from_json_bytes)
+/// validates raw JSON tokens directly and rejects escaped `b64ut` strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[must_use = "canonical digests should not be discarded"]
 pub struct Cad(#[serde(with = "crate::b64::non_empty")] Vec<u8>);
@@ -85,6 +90,11 @@ impl AsRef<[u8]> for Cad {
 // ============================================================================
 
 /// Coz digest (`czd`) — hash of canonical `{"cad":"...","sig":"..."}`.
+///
+/// Note that `serde::Deserialize` delegates to [`NonEmptyB64`], where JSON
+/// deserializers unescape string escapes such as `\u0041` before visiting
+/// `&str`. Wire-level Coz parsing via [`Coz::from_json_bytes`](crate::Coz::from_json_bytes)
+/// validates raw JSON tokens directly and rejects escaped `b64ut` strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[must_use = "coz digests should not be discarded"]
 pub struct Czd(#[serde(with = "crate::b64::non_empty")] Vec<u8>);
@@ -118,7 +128,15 @@ impl Czd {
 
     /// Compute `czd` from `cad` and signature bytes using a compile-time
     /// [`SigningAlgorithm`].
+    ///
+    /// Rejects empty `cad` or `sig` with [`ErrorCode::Empty`](crate::ErrorCode::Empty).
     pub fn compute<A: SigningAlgorithm>(cad: &Cad, sig: &[u8]) -> Result<Self> {
+        if cad.as_bytes().is_empty() {
+            return Err(Error::Empty("czd: cad must not be empty".into()));
+        }
+        if sig.is_empty() {
+            return Err(Error::Empty("czd: sig must not be empty".into()));
+        }
         let cad_b64 = cad.to_b64();
         let sig_b64 = b64::encode(sig);
         let mut buf = Vec::with_capacity(20 + cad_b64.len() + sig_b64.len());
@@ -196,7 +214,10 @@ pub fn compact_object(input: &[u8]) -> Result<Vec<u8>> {
 /// non-object JSON fails with [`ErrorCode::NotObject`](crate::ErrorCode::NotObject),
 /// and invalid UTF-8/JSON fails with [`ErrorCode::Json`](crate::ErrorCode::Json).
 pub fn canon(json: &[u8]) -> Result<Vec<String>> {
-    Ok(raw::members(json)?.into_iter().map(|m| m.name).collect())
+    Ok(raw::member_spans(json)?
+        .into_iter()
+        .map(|m| m.name)
+        .collect())
 }
 
 /// Generate the canonical form of a JSON object.
@@ -215,11 +236,13 @@ pub fn canonical(input: &[u8], fields: Option<&[&str]>) -> Result<Vec<u8>> {
         return raw::compact_object(input);
     };
     let members = raw::members(input)?;
+    let by_name: BTreeMap<&str, &raw::Member> =
+        members.iter().map(|m| (m.name.as_str(), m)).collect();
     let mut seen = BTreeSet::new();
     let selected: Vec<&raw::Member> = list
         .iter()
         .filter(|f| seen.insert(**f))
-        .filter_map(|f| members.iter().find(|m| m.name == *f))
+        .filter_map(|f| by_name.get(*f).copied())
         .collect();
     let mut out = vec![b'{'];
     for (n, m) in selected.into_iter().enumerate() {
@@ -254,7 +277,15 @@ pub fn canonical_hash_with_hash(
 
 /// Compute `czd` (hash of canonical `{"cad":"<b64ut>","sig":"<b64ut>"}`)
 /// using any Coz 1.0 [`DynHashAlg`].
+///
+/// Rejects empty `cad` or `sig` with [`ErrorCode::Empty`](crate::ErrorCode::Empty).
 pub fn gen_czd_with_hash(hash: &dyn DynHashAlg, cad: &[u8], sig: &[u8]) -> Result<Czd> {
+    if cad.is_empty() {
+        return Err(Error::Empty("czd: cad must not be empty".into()));
+    }
+    if sig.is_empty() {
+        return Err(Error::Empty("czd: sig must not be empty".into()));
+    }
     let cad_b64 = b64::encode(cad);
     let sig_b64 = b64::encode(sig);
     let mut buf = Vec::with_capacity(20 + cad_b64.len() + sig_b64.len());

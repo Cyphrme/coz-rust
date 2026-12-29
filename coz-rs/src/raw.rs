@@ -33,6 +33,18 @@ pub(crate) struct Member {
     /// Compacted member value (insignificant whitespace stripped, value bytes preserved).
     pub value: Vec<u8>,
     /// Byte range of the raw (uncompacted) value in the original input slice.
+    #[allow(dead_code)]
+    pub raw_range: Range<usize>,
+}
+
+/// One top-level JSON object member located in the original input slice
+/// without copying or allocating its value bytes.
+#[derive(Debug)]
+pub(crate) struct MemberSpan {
+    /// Decoded member name (with JSON escapes unescaped).
+    pub name: String,
+    /// Byte range of the raw (uncompacted) value in the original input slice.
+    #[allow(dead_code)]
     pub raw_range: Range<usize>,
 }
 
@@ -167,6 +179,35 @@ pub(crate) fn members(input: &[u8]) -> Result<Vec<Member>> {
 /// member value buffers on drop (including early `?` error returns).
 pub(crate) fn zeroizing_members(input: &[u8]) -> Result<ZeroizingMembers> {
     members(input).map(ZeroizingMembers)
+}
+
+/// Scan a single JSON object, validating all nested values (UTF-8, RFC 8259
+/// syntax, surrogates, nesting depth, and duplicate member names at any depth)
+/// and returning each top-level member's decoded name and raw byte span without
+/// allocating or copying value bytes.
+pub(crate) fn member_spans(input: &[u8]) -> Result<Vec<MemberSpan>> {
+    let s = core::str::from_utf8(input).map_err(|e| bad(&format!("invalid UTF-8: {e}")))?;
+    let mut sc = Scanner::new(input, s);
+    sc.ws();
+    match sc.peek() {
+        None => Err(bad("unexpected end of JSON input")),
+        Some(b'{') => {
+            let spans = sc.object_spans(0)?;
+            sc.ws();
+            if sc.i != input.len() {
+                return Err(bad("invalid data after top-level value"));
+            }
+            Ok(spans)
+        },
+        Some(_) => {
+            sc.value(None, 0)?;
+            sc.ws();
+            if sc.i != input.len() {
+                return Err(bad("invalid data after top-level value"));
+            }
+            Err(Error::NotObject("must be an object".into()))
+        },
+    }
 }
 
 /// Decode a single JSON string token into a Rust `String`.
@@ -531,6 +572,48 @@ impl<'a> Scanner<'a> {
                 Ok(slice)
             },
             _ => Err(bad("invalid JSON literal")),
+        }
+    }
+
+    fn object_spans(&mut self, depth: usize) -> Result<Vec<MemberSpan>> {
+        let next_depth = depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
+            return Err(bad("maximum JSON nesting depth exceeded"));
+        }
+        self.expect(b'{')?;
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(out);
+        }
+        loop {
+            self.ws();
+            let (_, decoded) = self.scan_string(true)?;
+            let name = decoded.ok_or_else(|| bad("internal key decode failure"))?;
+            if !seen.insert(name.clone()) {
+                return Err(Error::DuplicateMember(name));
+            }
+            self.ws();
+            self.expect(b':')?;
+            self.ws();
+            let raw_start = self.i;
+            self.value(None, next_depth)?;
+            let raw_end = self.i;
+            out.push(MemberSpan {
+                name,
+                raw_range: raw_start..raw_end,
+            });
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(out);
+                },
+                _ => return Err(bad("expected `,` or `}`")),
+            }
         }
     }
 

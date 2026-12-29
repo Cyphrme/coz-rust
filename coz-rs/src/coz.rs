@@ -11,7 +11,7 @@
 //!   Go PR #72, embedded `Key::consistent`, and `DEFAULT_MAX_RVK_SIZE`.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -355,20 +355,33 @@ impl Pay {
             return Ok(entries);
         };
 
-        let mut ordered = Vec::with_capacity(entries.len());
+        let mut order = Vec::with_capacity(entries.len());
         let mut used = alloc::vec![false; entries.len()];
-        for k in can {
-            if let Some((idx, entry)) = entries
+        {
+            let index: BTreeMap<&str, usize> = entries
                 .iter()
                 .enumerate()
-                .find(|(idx, (name, _))| !used[*idx] && name == k)
-            {
-                used[idx] = true;
-                ordered.push(entry.clone());
+                .map(|(idx, (name, _))| (name.as_str(), idx))
+                .collect();
+            for k in can {
+                if let Some(&idx) = index.get(k.as_str())
+                    && !used[idx]
+                {
+                    used[idx] = true;
+                    order.push(idx);
+                }
             }
         }
-        for (idx, entry) in entries.into_iter().enumerate() {
-            if !used[idx] {
+        for (idx, &was_used) in used.iter().enumerate() {
+            if !was_used {
+                order.push(idx);
+            }
+        }
+
+        let mut slots: Vec<Option<(String, Vec<u8>)>> = entries.into_iter().map(Some).collect();
+        let mut ordered = Vec::with_capacity(slots.len());
+        for idx in order {
+            if let Some(entry) = slots[idx].take() {
                 ordered.push(entry);
             }
         }
@@ -1058,5 +1071,42 @@ mod tests {
 
         let pay_neg = PayBuilder::new().now(-1).build().unwrap();
         assert_eq!(pay_neg.now, Some(-1));
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_entries_large_payload_preserves_order_and_appends_new_fields() {
+        let mut json = String::from("{");
+        for i in (0..2000).rev() {
+            if i != 1999 {
+                json.push(',');
+            }
+            json.push_str(&format!("\"k{i:04}\":{i}"));
+        }
+        json.push_str(",\"msg\":\"orig\"}");
+
+        let mut pay = Pay::from_json_bytes(json.as_bytes()).unwrap();
+        pay.msg = None; // drop one original field
+        pay.typ = Some(String::from("added")); // add one standard field
+        pay.set_custom_raw("z_new", b"42".to_vec()).unwrap();
+
+        let remarshaled = pay.to_json_bytes().unwrap();
+        let remarshaled_str = core::str::from_utf8(&remarshaled).unwrap();
+
+        // Exact surviving order (k1999 .. k0000), dropped msg omitted, newly
+        // added standard field ("typ") then custom field ("z_new") appended.
+        let mut expected = String::from("{");
+        for i in (0..2000).rev() {
+            if i != 1999 {
+                expected.push(',');
+            }
+            expected.push_str(&format!("\"k{i:04}\":{i}"));
+        }
+        expected.push_str(",\"typ\":\"added\",\"z_new\":42}");
+        assert_eq!(remarshaled_str, expected);
     }
 }

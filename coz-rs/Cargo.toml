@@ -54,8 +54,8 @@ symmetric = ["dep:hmac"]
 [dependencies]
 # Serialization (no_std + alloc capable)
 base64ct   = { workspace = true }
-serde      = { version = "1", default-features = false, features = ["derive", "alloc"] }
-serde_json = { version = "1", default-features = false, features = ["alloc", "raw_value"] }
+serde      = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "raw_value"] }
 
 # Core error, memory hygiene, RNG & crypto traits
 digest    = { version = "0.11", default-features = false, features = ["alloc", "mac"] }
@@ -73,11 +73,11 @@ sha3   = { version = "0.12", default-features = false, features = ["zeroize"], o
 shake  = { version = "0.1", default-features = false, features = ["zeroize"], optional = true }
 
 # ECDSA curves
-ecdsa = { version = "0.17", default-features = false, features = ["alloc", "digest"], optional = true }
+ecdsa = { version = "0.17.1", default-features = false, features = ["alloc", "digest"], optional = true }
 k256  = { version = "0.14", default-features = false, features = ["alloc", "ecdsa"], optional = true }
 p256  = { version = "0.14", default-features = false, features = ["alloc", "ecdsa"], optional = true }
 p384  = { version = "0.14", default-features = false, features = ["alloc", "ecdsa"], optional = true }
-p521  = { version = "0.14", default-features = false, features = ["alloc", "ecdsa"], optional = true }
+p521  = { version = "0.14.1", default-features = false, features = ["alloc", "ecdsa"], optional = true }
 
 # Ed25519 / Ed25519ph (ZIP-215 cofactored verification + RFC 8032 signing)
 curve25519-dalek = { version = "5.1", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"], optional = true }

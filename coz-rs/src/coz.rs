@@ -688,7 +688,7 @@ impl Coz {
             None => None,
         };
         let key_bytes = match self.key.as_ref() {
-            Some(key) => Some(Zeroizing::new(key.to_json_bytes()?)),
+            Some(key) => Some(key.to_json_bytes()?),
             None => None,
         };
         let cad_b64 = self.cad.as_ref().map(NonEmptyB64::encode);

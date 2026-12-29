@@ -853,6 +853,13 @@ impl FallibleSysRng {
         }
     }
 
+    pub(crate) fn check(&self) -> Result<()> {
+        if let Some(err) = self.err {
+            return Err(Error::InvalidKey(format!("OS CSPRNG unavailable: {err}")));
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish<T>(self, res: Result<T>) -> Result<T> {
         if let Some(err) = self.err {
             drop(res);

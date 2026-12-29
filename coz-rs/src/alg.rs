@@ -1277,6 +1277,30 @@ impl Registry {
         reg
     }
 
+    /// Return a lazily initialized, cached reference to [`Registry::standard`].
+    ///
+    /// Avoids constructing a fresh `Registry` on repeated convenience calls
+    /// (such as `serde::Deserialize` for [`Key`](crate::Key) or
+    /// [`Coz`](crate::Coz)).
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn standard_cached() -> &'static Self {
+        static STANDARD: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+        STANDARD.get_or_init(Self::standard)
+    }
+
+    pub(crate) fn with_standard<T>(f: impl FnOnce(&Self) -> T) -> T {
+        #[cfg(feature = "std")]
+        {
+            f(Self::standard_cached())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let reg = Self::standard();
+            f(&reg)
+        }
+    }
+
     #[cfg(all(
         feature = "symmetric",
         any(feature = "sha2", feature = "sha3", feature = "blake3")

@@ -315,6 +315,20 @@ pub(crate) fn decode_json_string_array(raw: &[u8]) -> Result<Vec<String>> {
     }
 }
 
+/// Compute the exact byte length produced by [`encode_json_string`] for `s`.
+#[must_use]
+pub(crate) fn encoded_json_string_len(s: &str) -> usize {
+    let mut len = 2 + s.len();
+    for &b in s.as_bytes() {
+        match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => len += 1,
+            0x00..=0x1f => len += 5,
+            _ => {},
+        }
+    }
+    len
+}
+
 /// Append `s` encoded as an RFC 8259 JSON string to `out`.
 ///
 /// Never escapes `<`, `>`, or `&` (matching Coz 1.0's `EscapeForHTML(false)`

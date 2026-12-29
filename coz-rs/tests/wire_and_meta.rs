@@ -736,16 +736,27 @@ fn meta_with_alg_hash_alg_and_error_cases() {
         ErrorCode::UnknownAlg
     );
 
-    // apply_meta clears stale `czd` when `sig` is absent and preserves `key` when present.
-    let mut stale = Coz::from_json_bytes(
+    // apply_meta rejects pre-populated tampered `czd` (including when `sig` is absent)
+    // atomically without mutating `self`, and preserves `key` when `czd` is unset.
+    let mut tampered = Coz::from_json_bytes(
         br#"{"pay":{"alg":"ES256"},"key":{"tag":"keep"},"czd":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
         &reg,
     )
     .unwrap();
-    stale.apply_meta(&reg).unwrap();
-    assert!(stale.czd.is_none());
+    let before = tampered.clone();
     assert_eq!(
-        stale.key.as_ref().and_then(|k| k.tag.as_deref()),
+        tampered.apply_meta(&reg).unwrap_err().code(),
+        ErrorCode::CzdMismatch
+    );
+    assert_eq!(tampered, before);
+
+    let mut unsigned =
+        Coz::from_json_bytes(br#"{"pay":{"alg":"ES256"},"key":{"tag":"keep"}}"#, &reg).unwrap();
+    unsigned.apply_meta(&reg).unwrap();
+    assert!(unsigned.czd.is_none());
+    assert!(unsigned.cad.is_some());
+    assert_eq!(
+        unsigned.key.as_ref().and_then(|k| k.tag.as_deref()),
         Some("keep")
     );
 
@@ -1058,13 +1069,20 @@ fn pay_marshal_mutated_pr196_cases() {
         assert_eq!(String::from_utf8(p.to_json_bytes().unwrap()).unwrap(), want);
     }
 
-    // 7. Move standard field to custom after clearing standard field (no duplicate)
+    // 7. Standard Coz `pay` fields cannot be shadowed via custom fields even
+    //    when the typed field is `None` (prevents `"rvk"` injection and policy bypass).
     {
         let mut p = Pay::from_json_bytes(br#"{"alg":"ES256","a":1}"#).unwrap();
         p.alg = None;
-        p.set_custom_raw("alg", br#""ES384""#.to_vec()).unwrap();
-        let want = r#"{"alg":"ES384","a":1}"#;
-        assert_eq!(String::from_utf8(p.to_json_bytes().unwrap()).unwrap(), want);
+        for reserved in ["alg", "now", "tmb", "typ", "rvk", "msg", "dig"] {
+            assert_eq!(
+                p.set_custom_raw(reserved, br#""x""#.to_vec())
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Type,
+                "standard field `{reserved}` must be rejected as custom"
+            );
+        }
     }
 
     // 8. Clear custom fields only
@@ -1084,11 +1102,15 @@ fn pay_marshal_mutated_pr196_cases() {
         );
     }
 
-    // 10. Duplicate introduced between standard and custom field -> DUPLICATE
+    // 10. Attempting to shadow a populated standard field fails immediately with TYPE
     {
         let mut p = Pay::from_json_bytes(br#"{"alg":"ES256","a":1}"#).unwrap();
-        p.set_custom_raw("alg", br#""ES384""#.to_vec()).unwrap();
-        assert_eq!(p.to_json_bytes().unwrap_err().code(), ErrorCode::Duplicate);
+        assert_eq!(
+            p.set_custom_raw("alg", br#""ES384""#.to_vec())
+                .unwrap_err()
+                .code(),
+            ErrorCode::Type
+        );
     }
 }
 

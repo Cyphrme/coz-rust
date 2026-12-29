@@ -251,7 +251,7 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
     /// when a creation timestamp is desired).
     pub fn generate_with_rng<R: Rng + CryptoRng>(rng: &mut R) -> Result<Self> {
         let () = Self::VALID_PARAMS;
-        let prv = Zeroizing::new(S::generate(rng)?);
+        let prv = S::generate(rng)?;
         let tmb = compute_symmetric_thumbprint::<S>(&prv)?;
         Ok(Self {
             prv,

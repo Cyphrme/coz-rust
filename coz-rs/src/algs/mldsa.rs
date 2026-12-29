@@ -19,12 +19,16 @@
 
 use alloc::format;
 use alloc::vec::Vec;
+use core::fmt;
 
 use digest::Digest;
-use ml_dsa::{EncodedVerifyingKey, ExpandedSigningKey, MlDsa65, Seed, Signature, VerifyingKey};
+use ed25519_dalek::Signer as _;
+use ml_dsa::{EncodedVerifyingKey, MlDsa65, Seed, Signature, VerifyingKey};
 use rand_core::{CryptoRng, Rng};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "std")]
+use crate::alg::FallibleSysRng;
 use crate::alg::{AlgParams, SigAlg, SigningAlgorithm};
 use crate::algs::ed25519::Ed25519;
 use crate::algs::hash::Sha512;
@@ -64,8 +68,9 @@ fn mldsa_message(cad: &[u8]) -> [u8; MESSAGE_LEN] {
     m
 }
 
-/// Extract the 32-byte ML-DSA-65 seed from a validated 64-byte composite `prv`.
-fn mldsa_seed_from_prv(prv: &[u8]) -> Result<Zeroizing<Seed>> {
+/// Extract the 32-byte ML-DSA-65 seed and 32-byte Ed25519 seed from a
+/// validated 64-byte composite `prv`.
+fn split_prv_seeds(prv: &[u8]) -> Result<(Zeroizing<Seed>, Zeroizing<[u8; ED25519_PRV_SIZE]>)> {
     if prv.len() != Mldsa65Ed25519::PARAMS.prv_size {
         return Err(Error::InvalidKey(format!(
             "{}: expected {}-byte prv, got {}",
@@ -74,13 +79,111 @@ fn mldsa_seed_from_prv(prv: &[u8]) -> Result<Zeroizing<Seed>> {
             prv.len()
         )));
     }
-    let mut seed = Zeroizing::new(Seed::default());
-    seed.copy_from_slice(&prv[..MLDSA_PRV_SIZE]);
-    Ok(seed)
+    let mut ml_seed = Zeroizing::new(Seed::default());
+    ml_seed.copy_from_slice(&prv[..MLDSA_PRV_SIZE]);
+    let mut ed_seed = Zeroizing::new([0u8; ED25519_PRV_SIZE]);
+    ed_seed.copy_from_slice(&prv[MLDSA_PRV_SIZE..]);
+    Ok((ml_seed, ed_seed))
+}
+
+/// Cached, drop-zeroizing signer for `MLDSA65-Ed25519`.
+///
+/// Expands the ML-DSA-65 seed once at construction (`ExpandA` / `ExpandS`) and
+/// holds both the expanded ML-DSA-65 signing key and `ed25519_dalek::SigningKey`
+/// (both implementing `ZeroizeOnDrop`). Prefer this type when signing multiple
+/// messages with the same key to avoid repeating per-signature seed expansion.
+pub struct Mldsa65Ed25519Signer {
+    ml_sk: ml_dsa::SigningKey<MlDsa65>,
+    ed_sk: ed25519_dalek::SigningKey,
+}
+
+impl fmt::Debug for Mldsa65Ed25519Signer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mldsa65Ed25519Signer")
+            .field("alg", &Mldsa65Ed25519::PARAMS.name)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Mldsa65Ed25519Signer {
+    /// Expand and cache a 64-byte composite `MLDSA65-Ed25519` private seed.
+    pub fn from_seed(prv: &[u8]) -> Result<Self> {
+        let (ml_seed, ed_seed) = split_prv_seeds(prv)?;
+        let ml_sk = ml_dsa::SigningKey::<MlDsa65>::from_seed(&ml_seed);
+        let ed_sk = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        Ok(Self { ml_sk, ed_sk })
+    }
+
+    /// Encode the 1984-byte composite public key (`ML-DSA-65 pub || Ed25519 pub`).
+    #[must_use]
+    pub fn verifying_key_bytes(&self) -> Vec<u8> {
+        let ml_pub = self.ml_sk.as_ref().encode();
+        let ed_pub = self.ed_sk.verifying_key().to_bytes();
+        let mut pub_key = Vec::with_capacity(Mldsa65Ed25519::PARAMS.pub_size);
+        pub_key.extend_from_slice(ml_pub.as_slice());
+        pub_key.extend_from_slice(&ed_pub);
+        pub_key
+    }
+
+    /// Sign canonical digest `cad` using FIPS 204 hedged signing with `rng`.
+    pub fn sign_with_rng<R: Rng + CryptoRng>(&self, cad: &[u8], rng: &mut R) -> Result<Vec<u8>> {
+        let m_prime = mldsa_message(cad);
+        let pq_sig = self
+            .ml_sk
+            .expanded_key()
+            .sign_randomized(&m_prime, LABEL, rng)
+            .map_err(|_| {
+                Error::InvalidKey(format!("{}: signing failed", Mldsa65Ed25519::PARAMS.name))
+            })?;
+        let ed_sig = self.ed_sk.try_sign(&m_prime).map_err(|e| {
+            Error::InvalidKey(format!(
+                "{}: Ed25519 signing failed: {e}",
+                Mldsa65Ed25519::PARAMS.name
+            ))
+        })?;
+        let mut sig = Vec::with_capacity(Mldsa65Ed25519::PARAMS.sig_size);
+        sig.extend_from_slice(pq_sig.encode().as_slice());
+        sig.extend_from_slice(&ed_sig.to_bytes());
+        Ok(sig)
+    }
+
+    /// Sign canonical digest `cad` using FIPS 204 hedged signing and the OS CSPRNG.
+    #[cfg(feature = "std")]
+    pub fn sign(&self, cad: &[u8]) -> Result<Vec<u8>> {
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_with_rng(cad, &mut rng);
+        rng.finish(res)
+    }
+
+    /// Sign canonical digest `cad` deterministically (for known-answer tests).
+    pub fn sign_deterministic(&self, cad: &[u8]) -> Result<Vec<u8>> {
+        let m_prime = mldsa_message(cad);
+        let pq_sig = self
+            .ml_sk
+            .expanded_key()
+            .sign_deterministic(&m_prime, LABEL)
+            .map_err(|_| {
+                Error::InvalidKey(format!("{}: signing failed", Mldsa65Ed25519::PARAMS.name))
+            })?;
+        let ed_sig = self.ed_sk.try_sign(&m_prime).map_err(|e| {
+            Error::InvalidKey(format!(
+                "{}: Ed25519 signing failed: {e}",
+                Mldsa65Ed25519::PARAMS.name
+            ))
+        })?;
+        let mut sig = Vec::with_capacity(Mldsa65Ed25519::PARAMS.sig_size);
+        sig.extend_from_slice(pq_sig.encode().as_slice());
+        sig.extend_from_slice(&ed_sig.to_bytes());
+        Ok(sig)
+    }
 }
 
 /// `MLDSA65-Ed25519`: RFC 10073 `id-MLDSA65-Ed25519-SHA512` post-quantum
 /// composite signing algorithm (FIPS 204 ML-DSA-65 + ZIP-215 Ed25519).
+///
+/// For repeated signing with the same key, prefer [`Mldsa65Ed25519Signer`] to
+/// cache the expanded ML-DSA-65 signing key across signatures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mldsa65Ed25519;
 
@@ -89,29 +192,12 @@ impl Mldsa65Ed25519 {
     /// deterministic ML-DSA-65 (with context `COMPSIG-MLDSA65-Ed25519-SHA512`)
     /// and pure RFC 8032 Ed25519 over the RFC 10073 message representative `M'`.
     ///
-    /// Prefer [`SigningAlgorithm::sign_with_rng`] (or [`SigningAlgorithm::sign`])
+    /// Prefer [`SigningAlgorithm::sign_with_rng`] (or [`Mldsa65Ed25519Signer`])
     /// in production; FIPS 204 hedged signing provides side-channel resistance.
     /// This deterministic helper exists for reproducible conformance and
     /// known-answer verification against RFC 10073 Appendix E.
     pub fn sign_deterministic(prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let ml_seed = mldsa_seed_from_prv(prv)?;
-        let m_prime = mldsa_message(cad);
-
-        let esk = ExpandedSigningKey::<MlDsa65>::from_seed(&ml_seed);
-        let pq_sig = esk
-            .sign_deterministic(&m_prime, LABEL)
-            .map_err(|_| Error::InvalidKey(format!("{}: signing failed", Self::PARAMS.name)))?;
-        let ed_sk = Zeroizing::new(
-            ed25519_zebra::SigningKey::try_from(&prv[MLDSA_PRV_SIZE..]).map_err(|_| {
-                Error::InvalidKey(format!("{}: invalid Ed25519 seed", Self::PARAMS.name))
-            })?,
-        );
-        let ed_sig = ed_sk.sign(&m_prime);
-
-        let mut sig = Vec::with_capacity(Self::PARAMS.sig_size);
-        sig.extend_from_slice(pq_sig.encode().as_slice());
-        sig.extend_from_slice(&ed_sig.to_bytes());
-        Ok(sig)
+        Mldsa65Ed25519Signer::from_seed(prv)?.sign_deterministic(cad)
     }
 }
 
@@ -120,7 +206,7 @@ impl SigningAlgorithm for Mldsa65Ed25519 {
 
     type Hash = Sha512;
 
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         let mut ml_seed = Zeroizing::new(Seed::default());
         rng.fill_bytes(ml_seed.as_mut_slice());
         let mut ed_seed = Zeroizing::new([0u8; ED25519_PRV_SIZE]);
@@ -129,25 +215,26 @@ impl SigningAlgorithm for Mldsa65Ed25519 {
         let ml_sk = ml_dsa::SigningKey::<MlDsa65>::from_seed(&ml_seed);
         let ml_pub = ml_sk.as_ref().encode();
 
-        let ed_sk = Zeroizing::new(ed25519_zebra::SigningKey::from_bytes(&ed_seed));
-        let ed_vk = ed_sk.verification_key();
+        let ed_sk = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let ed_vk = ed_sk.verifying_key().to_bytes();
 
-        let mut prv = Vec::with_capacity(Self::PARAMS.prv_size);
+        let mut prv = Zeroizing::new(Vec::with_capacity(Self::PARAMS.prv_size));
         prv.extend_from_slice(ml_seed.as_slice());
-        prv.extend_from_slice(&*ed_seed);
+        prv.extend_from_slice(ed_seed.as_slice());
 
         let mut pub_key = Vec::with_capacity(Self::PARAMS.pub_size);
         pub_key.extend_from_slice(ml_pub.as_slice());
-        pub_key.extend_from_slice(ed_vk.as_ref());
+        pub_key.extend_from_slice(&ed_vk);
 
         Ok((prv, pub_key))
     }
 
     fn derive_public(prv: &[u8]) -> Result<Vec<u8>> {
-        let ml_seed = mldsa_seed_from_prv(prv)?;
+        let (ml_seed, ed_seed) = split_prv_seeds(prv)?;
         let ml_sk = ml_dsa::SigningKey::<MlDsa65>::from_seed(&ml_seed);
         let ml_pub = ml_sk.as_ref().encode();
-        let ed_pub = Ed25519::derive_public(&prv[MLDSA_PRV_SIZE..])?;
+        let ed_sk = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+        let ed_pub = ed_sk.verifying_key().to_bytes();
 
         let mut pub_key = Vec::with_capacity(Self::PARAMS.pub_size);
         pub_key.extend_from_slice(ml_pub.as_slice());
@@ -184,20 +271,9 @@ impl SigningAlgorithm for Mldsa65Ed25519 {
     }
 
     fn sign_with_rng<R: Rng + CryptoRng>(prv: &[u8], cad: &[u8], rng: &mut R) -> Result<Vec<u8>> {
-        let ml_seed = mldsa_seed_from_prv(prv)?;
-        let m_prime = mldsa_message(cad);
-
-        // FIPS 204 hedged signing with RFC 10073 context `LABEL`.
-        let esk = ExpandedSigningKey::<MlDsa65>::from_seed(&ml_seed);
-        let pq_sig = esk
-            .sign_randomized(&m_prime, LABEL, rng)
-            .map_err(|_| Error::InvalidKey(format!("{}: signing failed", Self::PARAMS.name)))?;
-        let ed_sig = Ed25519::sign_with_rng(&prv[MLDSA_PRV_SIZE..], &m_prime, rng)?;
-
-        let mut sig = Vec::with_capacity(Self::PARAMS.sig_size);
-        sig.extend_from_slice(pq_sig.encode().as_slice());
-        sig.extend_from_slice(&ed_sig);
-        Ok(sig)
+        // FIPS 204 hedged signing with RFC 10073 context `LABEL`, avoiding
+        // `ExpandedSigningKey::from_seed`'s redundant ~60 KB deep clone.
+        Mldsa65Ed25519Signer::from_seed(prv)?.sign_with_rng(cad, rng)
     }
 
     fn verify(pub_key: &[u8], cad: &[u8], sig: &[u8]) -> bool {
@@ -211,14 +287,17 @@ impl SigningAlgorithm for Mldsa65Ed25519 {
             return false;
         }
 
+        // Parse and validate the ML-DSA signature (z-norm and hint encoding)
+        // BEFORE decoding the verifying key (which expands the 30-polynomial
+        // NTT matrix A).
+        let Ok(ml_sig) = Signature::<MlDsa65>::try_from(&sig[..MLDSA_SIG_SIZE]) else {
+            return false;
+        };
         let Ok(vk_enc) = <&EncodedVerifyingKey<MlDsa65>>::try_from(&pub_key[..MLDSA_PUB_SIZE])
         else {
             return false;
         };
         let vk = VerifyingKey::<MlDsa65>::decode(vk_enc);
-        let Ok(ml_sig) = Signature::<MlDsa65>::try_from(&sig[..MLDSA_SIG_SIZE]) else {
-            return false;
-        };
         vk.verify_with_context(&m_prime, LABEL, &ml_sig)
     }
 }

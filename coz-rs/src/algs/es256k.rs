@@ -78,10 +78,11 @@ impl SigningAlgorithm for ES256k {
 
     type Hash = Sha256;
 
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         let sk = k256::ecdsa::SigningKey::generate_from_rng(rng);
         let raw_prv = Zeroizing::new(sk.to_bytes());
-        let prv = raw_prv.to_vec();
+        let mut prv = Zeroizing::new(Vec::with_capacity(Self::PARAMS.prv_size));
+        prv.extend_from_slice(&raw_prv);
         let vk = k256::ecdsa::VerifyingKey::from(&sk);
         let pub_bytes = encode_public_key(&vk)?;
         Ok((prv, pub_bytes))

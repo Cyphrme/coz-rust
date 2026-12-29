@@ -375,7 +375,7 @@ impl Key {
         rng: &mut dyn DynCryptoRng,
     ) -> Result<Self> {
         if let Some(sym) = registry.sym(alg) {
-            let prv = Zeroizing::new(sym.generate(rng)?);
+            let prv = sym.generate(rng)?;
             let mut key = Self {
                 alg: Some(String::from(alg)),
                 prv: Some(prv),
@@ -393,7 +393,7 @@ impl Key {
         let (prv, pub_bytes) = sig.generate(rng)?;
         let mut key = Self {
             alg: Some(String::from(alg)),
-            prv: Some(Zeroizing::new(prv)),
+            prv: Some(prv),
             now,
             pub_key: Some(pub_bytes),
             ..Self::default()
@@ -1472,6 +1472,7 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 /// use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, SigningAlgorithm};
 /// use coz_rs::rand_core::{CryptoRng, Rng};
 /// use coz_rs::SigningKey;
+/// use coz_rs::zeroize::Zeroizing;
 ///
 /// struct DummyHash;
 /// impl HashAlgorithm for DummyHash {
@@ -1493,8 +1494,10 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 ///         64,
 ///     );
 ///     type Hash = DummyHash;
-///     fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
-///         Ok((vec![1u8; 32], vec![2u8; 32]))
+///     fn generate<R: Rng + CryptoRng>(
+///         _rng: &mut R,
+///     ) -> coz_rs::Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+///         Ok((Zeroizing::new(vec![1u8; 32]), vec![2u8; 32]))
 ///     }
 ///     fn derive_public(_prv: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![2u8; 32]) }
 ///     fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> coz_rs::Result<Vec<u8>> {
@@ -1514,6 +1517,7 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 /// use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, SigningAlgorithm};
 /// use coz_rs::rand_core::{CryptoRng, Rng};
 /// use coz_rs::SigningKey;
+/// use coz_rs::zeroize::Zeroizing;
 ///
 /// struct DummyHash;
 /// impl HashAlgorithm for DummyHash {
@@ -1535,8 +1539,10 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 ///         64,
 ///     );
 ///     type Hash = DummyHash;
-///     fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
-///         Ok((vec![1u8; 32], vec![2u8; 32]))
+///     fn generate<R: Rng + CryptoRng>(
+///         _rng: &mut R,
+///     ) -> coz_rs::Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+///         Ok((Zeroizing::new(vec![1u8; 32]), vec![2u8; 32]))
 ///     }
 ///     fn derive_public(_prv: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![2u8; 32]) }
 ///     fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> coz_rs::Result<Vec<u8>> {
@@ -1579,8 +1585,7 @@ impl<A: SigningAlgorithm> SigningKey<A> {
     /// Generate a new random signing key using a custom [`CryptoRng`].
     pub fn generate_with_rng<R: Rng + CryptoRng>(rng: &mut R) -> Result<Self> {
         let () = Self::VALID_PARAMS;
-        let (prv, pub_bytes) = A::generate(rng)?;
-        let prv_bytes = Zeroizing::new(prv);
+        let (prv_bytes, pub_bytes) = A::generate(rng)?;
         let verifying_key = VerifyingKey::<A>::from_bytes(pub_bytes)?;
         Ok(Self {
             prv_bytes,
@@ -1913,8 +1918,8 @@ mod thumbprint_serde_tests {
         );
         type Hash = EmptyDigestHash<EMPTY_ON_CZD>;
 
-        fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            Ok((vec![1; 4], vec![2; 4]))
+        fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            Ok((Zeroizing::new(vec![1; 4]), vec![2; 4]))
         }
         fn derive_public(_prv: &[u8]) -> Result<Vec<u8>> {
             Ok(vec![2; 4])

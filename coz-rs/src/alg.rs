@@ -685,7 +685,10 @@ pub trait SigningAlgorithm: Send + Sync + 'static {
     type Hash: HashAlgorithm;
 
     /// Generate a fresh `(prv, pub)` key pair using `rng`.
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)>;
+    ///
+    /// Returns private key bytes wrapped in [`Zeroizing`] so secret material
+    /// is wiped on drop by construction.
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)>;
 
     /// Derive the public key bytes from private key bytes.
     fn derive_public(prv: &[u8]) -> Result<Vec<u8>>;
@@ -736,15 +739,17 @@ pub trait SigningAlgorithm: Send + Sync + 'static {
     /// Sign canonical digest `cad` with private key `prv` using the OS CSPRNG.
     #[cfg(feature = "std")]
     fn sign(prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        Self::sign_with_rng(prv, cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = Self::sign_with_rng(prv, cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Sign `cad` using the OS CSPRNG, optionally reusing pre-derived `pub_key`.
     #[cfg(feature = "std")]
     fn sign_with_pub(prv: &[u8], pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        Self::sign_with_pub_and_rng(prv, pub_key, cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = Self::sign_with_pub_and_rng(prv, pub_key, cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Verify signature `sig` over canonical digest `cad` with `pub_key`.
@@ -765,14 +770,17 @@ pub trait SymmetricAlgorithm: Send + Sync + 'static {
     type Hash: HmacHashAlgorithm;
 
     /// Generate a fresh high-entropy secret key of `Self::PARAMS.prv_size` bytes.
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<Vec<u8>> {
+    ///
+    /// Returns key bytes wrapped in [`Zeroizing`] so secret material is wiped
+    /// on drop by construction.
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<Zeroizing<Vec<u8>>> {
         if Self::PARAMS.prv_size < MIN_SYM_PRV_SIZE {
             return Err(Error::InvalidKey(format!(
                 "{}: prv_size must be at least {MIN_SYM_PRV_SIZE} bytes",
                 Self::PARAMS.name
             )));
         }
-        let mut prv = alloc::vec![0u8; Self::PARAMS.prv_size];
+        let mut prv = Zeroizing::new(alloc::vec![0u8; Self::PARAMS.prv_size]);
         rng.fill_bytes(&mut prv);
         Ok(prv)
     }
@@ -823,6 +831,74 @@ impl TryRng for DynRngAdapter<'_> {
 
 impl TryCryptoRng for DynRngAdapter<'_> {}
 
+/// Non-panicking `std` CSPRNG adapter over [`getrandom::fill`].
+///
+/// On a healthy OS, every byte comes directly from `getrandom::fill`. If the
+/// OS entropy source fails, the first error is latched and non-zero counter
+/// bytes are returned solely so any internal rejection-sampling loop
+/// terminates cleanly; callers MUST call [`FallibleSysRng::finish`] before
+/// returning so no fallback output can ever escape.
+#[cfg(feature = "std")]
+pub(crate) struct FallibleSysRng {
+    err: Option<getrandom::Error>,
+    fallback_counter: u8,
+}
+
+#[cfg(feature = "std")]
+impl FallibleSysRng {
+    pub(crate) const fn new() -> Self {
+        Self {
+            err: None,
+            fallback_counter: 0,
+        }
+    }
+
+    pub(crate) fn finish<T>(self, res: Result<T>) -> Result<T> {
+        if let Some(err) = self.err {
+            drop(res);
+            return Err(Error::InvalidKey(format!("OS CSPRNG unavailable: {err}")));
+        }
+        res
+    }
+}
+
+#[cfg(feature = "std")]
+impl TryRng for FallibleSysRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> core::result::Result<u32, Infallible> {
+        let mut buf = [0u8; 4];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> core::result::Result<u64, Infallible> {
+        let mut buf = [0u8; 8];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Infallible> {
+        if self.err.is_none() {
+            match getrandom::fill(dst) {
+                Ok(()) => return Ok(()),
+                Err(e) => self.err = Some(e),
+            }
+        }
+        for byte in dst {
+            self.fallback_counter = self.fallback_counter.wrapping_add(1);
+            if self.fallback_counter == 0 {
+                self.fallback_counter = 1;
+            }
+            *byte = self.fallback_counter;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "std")]
+impl TryCryptoRng for FallibleSysRng {}
+
 /// Object-safe dynamic view of a [`HashAlgorithm`].
 pub trait DynHashAlg: Send + Sync {
     /// Concrete [`TypeId`] of the underlying [`HashAlgorithm`] type.
@@ -854,7 +930,7 @@ pub trait DynSigAlg: Send + Sync {
     fn params(&self) -> AlgParams;
 
     /// Generate a fresh `(prv, pub)` key pair using a cryptographic RNG.
-    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Vec<u8>, Vec<u8>)>;
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)>;
 
     /// Derive the public key bytes from `prv`.
     fn derive_public(&self, prv: &[u8]) -> Result<Vec<u8>>;
@@ -881,15 +957,17 @@ pub trait DynSigAlg: Send + Sync {
     /// Sign canonical digest `cad` with `prv` using the OS CSPRNG.
     #[cfg(feature = "std")]
     fn sign(&self, prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        self.sign_with_rng(prv, cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_with_rng(prv, cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Sign `cad` using the OS CSPRNG, reusing pre-derived `pub_key`.
     #[cfg(feature = "std")]
     fn sign_with_pub(&self, prv: &[u8], pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        self.sign_with_pub_and_rng(prv, pub_key, cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_with_pub_and_rng(prv, pub_key, cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Verify signature `sig` over `cad` with `pub_key`.
@@ -902,7 +980,7 @@ pub trait DynSymAlg: Send + Sync {
     fn params(&self) -> AlgParams;
 
     /// Generate a fresh secret key using a cryptographic RNG.
-    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Vec<u8>>;
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Zeroizing<Vec<u8>>>;
 
     /// Compute the HMAC used for symmetric key thumbprints.
     fn hmac(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>>;
@@ -985,7 +1063,7 @@ impl<A: SigningAlgorithm> DynSigAlg for SigAdapter<A> {
         A::PARAMS
     }
 
-    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         let mut adapter = DynRngAdapter(rng);
         A::generate(&mut adapter)
     }
@@ -1060,7 +1138,7 @@ impl<S: SymmetricAlgorithm> DynSymAlg for SymAdapter<S> {
         S::PARAMS
     }
 
-    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Vec<u8>> {
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Zeroizing<Vec<u8>>> {
         let mut adapter = DynRngAdapter(rng);
         S::generate(&mut adapter)
     }
@@ -2257,8 +2335,8 @@ mod tests {
 
         type Hash = DummyHash;
 
-        fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            let mut prv = vec![0u8; 8];
+        fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            let mut prv = Zeroizing::new(vec![0u8; 8]);
             rng.fill_bytes(&mut prv);
             let pub_k = Self::derive_public(&prv)?;
             Ok((prv, pub_k))
@@ -2407,8 +2485,8 @@ mod tests {
 
         type Hash = DummyHash;
 
-        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            Ok((vec![0; 8], vec![0; 8]))
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            Ok((Zeroizing::new(vec![0; 8]), vec![0; 8]))
         }
 
         fn derive_public(_: &[u8]) -> Result<Vec<u8>> {
@@ -2440,8 +2518,8 @@ mod tests {
 
         type Hash = DummyHash;
 
-        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            Ok((vec![0; 8], vec![0; 8]))
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            Ok((Zeroizing::new(vec![0; 8]), vec![0; 8]))
         }
 
         fn derive_public(_: &[u8]) -> Result<Vec<u8>> {
@@ -2476,8 +2554,8 @@ mod tests {
 
         type Hash = DummyHash;
 
-        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            Ok((vec![0; 8], vec![0; 8]))
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            Ok((Zeroizing::new(vec![0; 8]), vec![0; 8]))
         }
 
         fn derive_public(_: &[u8]) -> Result<Vec<u8>> {

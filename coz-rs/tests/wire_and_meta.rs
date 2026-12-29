@@ -153,8 +153,8 @@ impl SigningAlgorithm for TestEs256 {
 
     fn generate<R: rand_core::Rng + rand_core::CryptoRng>(
         _rng: &mut R,
-    ) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
-        Ok((vec![0u8; 32], vec![0u8; 64]))
+    ) -> coz_rs::Result<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>)> {
+        Ok((zeroize::Zeroizing::new(vec![0u8; 32]), vec![0u8; 64]))
     }
 
     fn derive_public(_prv: &[u8]) -> coz_rs::Result<Vec<u8>> {

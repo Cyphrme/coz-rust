@@ -668,13 +668,13 @@ fn cross_algorithm_rejection_ed25519_vs_ed25519ph() {
     let key_ed = Key {
         alg: Some("Ed25519".into()),
         pub_key: Some(pub_key.clone()),
-        prv: Some(Zeroizing::new(prv.clone())),
+        prv: Some(prv.clone()),
         ..Key::default()
     };
     let key_ph = Key {
         alg: Some("Ed25519ph".into()),
         pub_key: Some(pub_key),
-        prv: Some(Zeroizing::new(prv)),
+        prv: Some(prv),
         ..Key::default()
     };
 

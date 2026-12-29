@@ -933,8 +933,8 @@ mod key_lifecycle {
 
         fn generate<R: rand_core::Rng + rand_core::CryptoRng>(
             rng: &mut R,
-        ) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
-            let mut prv = vec![0u8; 32];
+        ) -> coz_rs::Result<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>)> {
+            let mut prv = zeroize::Zeroizing::new(vec![0u8; 32]);
             rng.fill_bytes(&mut prv);
             let pub_k = Self::derive_public(&prv)?;
             Ok((prv, pub_k))

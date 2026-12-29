@@ -142,11 +142,41 @@ const fn assert_valid_genus_family(genus: GenAlg, family: FamAlg) {
     );
 }
 
+/// Compile-time invariant check for an associated [`HashAlgorithm`]'s
+/// parameters, matching [`Registry::register_hash`].
+pub(crate) const fn assert_valid_hash_params(hash_p: AlgParams) {
+    assert_valid_alg_name(hash_p.name);
+    assert_valid_genus_family(hash_p.genus, hash_p.family);
+    assert!(
+        matches!(hash_p.use_kind, AlgUse::Hsh) && !hash_p.is_symmetric,
+        "HashAlgorithm requires use_kind == AlgUse::Hsh and is_symmetric == false"
+    );
+    assert!(
+        const_bytes_eq(hash_p.hash.as_bytes(), hash_p.name.as_bytes()),
+        "HashAlgorithm requires PARAMS.hash == PARAMS.name"
+    );
+    assert!(
+        hash_p.hash_size > 0 && hash_p.hash_size_b64 == b64_encoded_len(hash_p.hash_size),
+        "HashAlgorithm requires positive hash_size and exact hash_size_b64"
+    );
+    assert!(
+        hash_p.pub_size == 0
+            && hash_p.pub_size_b64 == 0
+            && hash_p.prv_size == 0
+            && hash_p.prv_size_b64 == 0
+            && hash_p.sig_size == 0
+            && hash_p.sig_size_b64 == 0
+            && hash_p.curve.is_none(),
+        "HashAlgorithm must not declare key, signature, or curve parameters"
+    );
+}
+
 /// Compile-time invariant check for asymmetric [`SigningAlgorithm`] parameters,
 /// matching [`Registry::register_sig`].
 pub(crate) const fn assert_valid_sig_params(p: AlgParams, hash_p: AlgParams) {
     assert_valid_alg_name(p.name);
     assert_valid_genus_family(p.genus, p.family);
+    assert_valid_hash_params(hash_p);
     assert!(
         matches!(p.use_kind, AlgUse::Sig) && !p.is_symmetric,
         "SigningAlgorithm requires use_kind == AlgUse::Sig and is_symmetric == false"
@@ -182,6 +212,7 @@ pub(crate) const fn assert_valid_sig_params(p: AlgParams, hash_p: AlgParams) {
 pub(crate) const fn assert_valid_sym_params(p: AlgParams, hash_p: AlgParams) {
     assert_valid_alg_name(p.name);
     assert_valid_genus_family(p.genus, p.family);
+    assert_valid_hash_params(hash_p);
     assert!(
         matches!(p.use_kind, AlgUse::Sig),
         "SymmetricKey requires S::PARAMS.use_kind == AlgUse::Sig"
@@ -2686,5 +2717,51 @@ mod tests {
             got_syms.is_empty(),
             "Registry::standard() must not pre-register symmetric algorithms"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "use_kind == AlgUse::Hsh")]
+    fn assert_valid_hash_params_rejects_non_hash_use_kind() {
+        let bad = AlgParams {
+            name: "NOT-A-HASH",
+            genus: GenAlg::Sha2,
+            family: FamAlg::Sha,
+            use_kind: AlgUse::Sig,
+            hash: "NOT-A-HASH",
+            hash_size: 32,
+            hash_size_b64: 43,
+            pub_size: 0,
+            pub_size_b64: 0,
+            prv_size: 0,
+            prv_size_b64: 0,
+            sig_size: 0,
+            sig_size_b64: 0,
+            curve: None,
+            is_symmetric: false,
+        };
+        assert_valid_hash_params(bad);
+    }
+
+    #[test]
+    #[should_panic(expected = "must not contain ':'")]
+    fn assert_valid_hash_params_rejects_invalid_hash_name() {
+        let bad = AlgParams {
+            name: "BAD:NAME",
+            genus: GenAlg::Sha2,
+            family: FamAlg::Sha,
+            use_kind: AlgUse::Hsh,
+            hash: "BAD:NAME",
+            hash_size: 32,
+            hash_size_b64: 43,
+            pub_size: 0,
+            pub_size_b64: 0,
+            prv_size: 0,
+            prv_size_b64: 0,
+            sig_size: 0,
+            sig_size_b64: 0,
+            curve: None,
+            is_symmetric: false,
+        };
+        assert_valid_hash_params(bad);
     }
 }

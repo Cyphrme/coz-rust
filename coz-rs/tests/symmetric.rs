@@ -21,19 +21,8 @@ mod sha2_suite {
     use rand_core::{TryCryptoRng, TryRng};
 
     // ========================================================================
-    // Constant-time slice equality and deterministic test CSPRNG
+    // Deterministic test CSPRNG
     // ========================================================================
-
-    fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
-    }
 
     struct DeterministicTestRng(u64);
 
@@ -96,7 +85,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -119,7 +108,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha512 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -143,7 +132,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -168,7 +157,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -265,7 +254,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -288,7 +277,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -311,7 +300,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 

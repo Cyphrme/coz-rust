@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::TypeId;
 use core::convert::Infallible;
 use core::fmt;
 use core::marker::PhantomData;
@@ -25,6 +26,8 @@ use core::str::FromStr;
 
 use rand_core::{CryptoRng, Rng, TryCryptoRng, TryRng};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 
@@ -646,10 +649,23 @@ pub trait HashAlgorithm: Send + Sync + 'static {
 }
 
 /// Open trait for hash algorithms that support HMAC computation (needed for
-/// symmetric key thumbprints).
+/// symmetric key thumbprints and HMAC verification).
 pub trait HmacHashAlgorithm: HashAlgorithm {
     /// Compute `HMAC(Self, key, data)`.
     fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>>;
+
+    /// Verify `HMAC(Self, key, data)` against `tag` in constant time.
+    ///
+    /// Returns `false` if HMAC computation fails, lengths differ, or tag bytes
+    /// do not match.
+    #[must_use]
+    fn verify_hmac(key: &[u8], data: &[u8], tag: &[u8]) -> bool {
+        let Ok(expected) = Self::hmac(key, data) else {
+            return false;
+        };
+        let expected = Zeroizing::new(expected);
+        bool::from(expected.as_slice().ct_eq(tag))
+    }
 }
 
 /// Open trait for asymmetric Coz signing algorithms.
@@ -765,6 +781,10 @@ pub trait SymmetricAlgorithm: Send + Sync + 'static {
     fn sign(prv: &[u8], cad: &[u8]) -> Result<Vec<u8>>;
 
     /// Verify signature `sig` over `cad` using secret key `prv`.
+    ///
+    /// Implementations MUST compare authentication tags in constant time
+    /// (for example via [`HmacHashAlgorithm::verify_hmac`] or
+    /// `subtle::ConstantTimeEq`) to avoid MAC forgery timing side channels.
     fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool;
 }
 
@@ -805,6 +825,9 @@ impl TryCryptoRng for DynRngAdapter<'_> {}
 
 /// Object-safe dynamic view of a [`HashAlgorithm`].
 pub trait DynHashAlg: Send + Sync {
+    /// Concrete [`TypeId`] of the underlying [`HashAlgorithm`] type.
+    fn type_id(&self) -> TypeId;
+
     /// Normative algorithm parameters.
     fn params(&self) -> AlgParams;
 
@@ -819,6 +842,10 @@ pub trait DynHashAlg: Send + Sync {
 
     /// Compute `HMAC(self, key, data)` if this hash supports HMAC.
     fn hmac(&self, key: &[u8], data: &[u8]) -> Option<Result<Vec<u8>>>;
+
+    /// Verify `HMAC(self, key, data)` against `tag` in constant time if this
+    /// hash supports HMAC.
+    fn verify_hmac(&self, key: &[u8], data: &[u8], tag: &[u8]) -> Option<bool>;
 }
 
 /// Object-safe dynamic view of an asymmetric [`SigningAlgorithm`].
@@ -890,6 +917,10 @@ pub trait DynSymAlg: Send + Sync {
 struct HashAdapter<H: HashAlgorithm>(PhantomData<fn() -> H>);
 
 impl<H: HashAlgorithm> DynHashAlg for HashAdapter<H> {
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<H>()
+    }
+
     fn params(&self) -> AlgParams {
         H::PARAMS
     }
@@ -909,11 +940,19 @@ impl<H: HashAlgorithm> DynHashAlg for HashAdapter<H> {
     fn hmac(&self, _key: &[u8], _data: &[u8]) -> Option<Result<Vec<u8>>> {
         None
     }
+
+    fn verify_hmac(&self, _key: &[u8], _data: &[u8], _tag: &[u8]) -> Option<bool> {
+        None
+    }
 }
 
 struct HmacHashAdapter<H: HmacHashAlgorithm>(PhantomData<fn() -> H>);
 
 impl<H: HmacHashAlgorithm> DynHashAlg for HmacHashAdapter<H> {
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<H>()
+    }
+
     fn params(&self) -> AlgParams {
         H::PARAMS
     }
@@ -932,6 +971,10 @@ impl<H: HmacHashAlgorithm> DynHashAlg for HmacHashAdapter<H> {
 
     fn hmac(&self, key: &[u8], data: &[u8]) -> Option<Result<Vec<u8>>> {
         Some(H::hmac(key, data))
+    }
+
+    fn verify_hmac(&self, key: &[u8], data: &[u8], tag: &[u8]) -> Option<bool> {
+        Some(H::verify_hmac(key, data, tag))
     }
 }
 
@@ -1278,6 +1321,12 @@ impl Registry {
                 p.name, p.hash
             )));
         };
+        if reg_hash.type_id() != TypeId::of::<A::Hash>() {
+            return Err(Error::UnknownAlg(format!(
+                "signing alg `{}` associated hash type disagrees with registered hash `{}`",
+                p.name, p.hash
+            )));
+        }
         if p.hash_size != reg_hash.params().hash_size || p.hash_size != A::Hash::PARAMS.hash_size {
             return Err(Error::UnknownAlg(format!(
                 "signing alg `{}` hash_size {} disagrees with hash `{}` size {}",
@@ -1345,6 +1394,12 @@ impl Registry {
                 p.name, p.hash
             )));
         };
+        if reg_hash.type_id() != TypeId::of::<S::Hash>() {
+            return Err(Error::UnknownAlg(format!(
+                "symmetric alg `{}` associated hash type disagrees with registered hash `{}`",
+                p.name, p.hash
+            )));
+        }
         if !reg_hash.supports_hmac() {
             return Err(Error::UnknownAlg(format!(
                 "symmetric alg `{}` hash `{}` does not support HMAC",

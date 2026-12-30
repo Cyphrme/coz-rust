@@ -96,7 +96,8 @@ impl HashStreamer for Blake3Streamer {
     }
 
     fn finalize_box(self: Box<Self>) -> Vec<u8> {
-        self.0.finalize().as_bytes().to_vec()
+        let hash = Zeroizing::new(self.0.finalize());
+        hash.as_bytes().to_vec()
     }
 
     fn clone_box(&self) -> Box<dyn HashStreamer> {
@@ -169,7 +170,13 @@ fn rfc2104_hmac<H: HashAlgorithm, const BLOCK_SIZE: usize>(
 ) -> Result<Vec<u8>> {
     let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
     if key.len() > BLOCK_SIZE {
-        let hashed = Zeroizing::new(H::hash(key));
+        let hashed = Zeroizing::new(match H::new_streamer() {
+            Some(mut s) => {
+                s.update(key);
+                s.finalize_box()
+            },
+            None => H::hash(key),
+        });
         let copy_len = hashed.len().min(BLOCK_SIZE);
         k_block[..copy_len].copy_from_slice(&hashed[..copy_len]);
     } else {

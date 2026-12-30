@@ -806,8 +806,10 @@ fn go_rust_bidirectional_differential_interop() {
         let key = Key::generate_with_rng(alg, Some(fixed_now), &reg, &mut rng)
             .unwrap_or_else(|e| panic!("Rust generate `{alg}` failed: {e}"));
         let tmb = key.tmb.as_ref().expect("generated key has tmb").to_b64();
-        let key_json = String::from_utf8(key.to_json_bytes().expect("serialize Rust key"))
-            .expect("UTF-8 key JSON");
+        let key_json_bytes = key.to_json_bytes().expect("serialize Rust key");
+        let key_json = core::str::from_utf8(&key_json_bytes)
+            .expect("UTF-8 key JSON")
+            .to_owned();
 
         // Payload with custom fields, Unicode, unescaped HTML (`<&>`), exact numbers, and `now`.
         let mut pay = Pay::new();

@@ -1294,8 +1294,7 @@ fn end_to_end_key_sign_verify_revoke_lifecycle() {
     pay.now = Some(1);
     pay.tmb = key.tmb.clone();
     pay.typ = Some("cyphr.me/msg/create".into());
-    pay.set_custom_raw("msg", br#""Hello ES256k""#.to_vec())
-        .unwrap();
+    pay.msg = Some("Hello ES256k".into());
 
     let coz = key
         .sign_pay_with_rng(&mut pay, now, &reg, &mut rng)
@@ -1352,8 +1351,7 @@ fn std_convenience_sign_pay_verify_and_revoke() {
     pay.alg = Some("ES256k".into());
     pay.now = Some(1);
     pay.tmb = key.tmb.clone();
-    pay.set_custom_raw("msg", br#""std path""#.to_vec())
-        .unwrap();
+    pay.msg = Some("std path".into());
 
     let coz = key.sign_pay(&mut pay, &reg).unwrap();
     assert!(key.verify_coz(&coz, &reg).unwrap());

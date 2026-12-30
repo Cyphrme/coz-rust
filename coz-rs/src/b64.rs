@@ -28,12 +28,33 @@ use core::str::FromStr;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 
+/// Return the canonical unpadded `b64ut` string length for `byte_len` bytes,
+/// returning `None` if the encoded length would overflow `usize`.
+///
+/// Overflow-safe across the full `usize` domain on both 32-bit and 64-bit
+/// targets.
+#[must_use]
+pub const fn checked_encoded_len(byte_len: usize) -> Option<usize> {
+    let Some(full) = (byte_len / 3).checked_mul(4) else {
+        return None;
+    };
+    let rem = match byte_len % 3 {
+        0 => 0,
+        1 => 2,
+        _ => 3,
+    };
+    full.checked_add(rem)
+}
+
 /// Return the canonical unpadded `b64ut` string length for `byte_len` bytes.
 ///
-/// Computes `ceil(4 * byte_len / 3)` without overflowing on large inputs.
+/// Computes `ceil(4 * byte_len / 3)`. Callers must ensure
+/// `byte_len <= (usize::MAX / 4) * 3 + 2` (equivalently `checked_encoded_len(byte_len).is_some()`);
+/// for untrusted lengths, prefer [`checked_encoded_len`].
 #[must_use]
 pub const fn encoded_len(byte_len: usize) -> usize {
     (byte_len / 3) * 4
@@ -73,6 +94,52 @@ pub fn decode_bytes(src: &[u8]) -> Result<Vec<u8>> {
 /// Strictly decode a canonical `b64ut` string into raw bytes.
 pub fn decode(s: &str) -> Result<Vec<u8>> {
     decode_bytes(s.as_bytes())
+}
+
+/// Strictly decode canonical `b64ut` ASCII bytes directly into a
+/// [`Zeroizing<Vec<u8>>`] buffer.
+///
+/// Unlike [`decode_bytes`], writes decoded bytes directly into a pre-sized
+/// zeroizing buffer via `Base64UrlUnpadded::decode` so malformed inputs
+/// (such as non-canonical trailing bits or `=` padding) wipe any partially
+/// decoded secret bytes on drop instead of leaving them on the heap.
+pub fn decode_bytes_zeroizing(src: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let s = core::str::from_utf8(src)
+        .map_err(|_| Error::Type("invalid b64ut: non-UTF-8 bytes".into()))?;
+    let max_len = (s.len() / 4) * 3 + ((s.len() % 4) * 3) / 4;
+    let mut buf = Zeroizing::new(alloc::vec![0u8; max_len]);
+    let decoded_len = Base64UrlUnpadded::decode(s, &mut buf)
+        .map_err(|e| Error::Type(format!("invalid b64ut: {e}")))?
+        .len();
+    buf.truncate(decoded_len);
+    if encoded_len(buf.len()) != src.len() {
+        return Err(Error::Type("invalid b64ut: non-canonical length".into()));
+    }
+    Ok(buf)
+}
+
+/// Strictly decode a raw JSON string token containing non-empty canonical
+/// `b64ut` directly into a [`Zeroizing<Vec<u8>>`] buffer.
+///
+/// Intended for secret wire fields such as `key.prv`. Validates strict JSON
+/// syntax first (`ErrorCode::Json` / `ErrorCode::Duplicate`), then rejects
+/// non-string tokens or invalid `b64ut` with `ErrorCode::Type` and `""` with
+/// `ErrorCode::Empty` while wiping any partially decoded bytes on error.
+pub fn decode_json_bytes_zeroizing(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    crate::raw::check_json_value(raw)?;
+    decode_json_bytes_zeroizing_prevalidated(raw)
+}
+
+pub(crate) fn decode_json_bytes_zeroizing_prevalidated(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let trimmed = trim_json_ws(raw);
+    if trimmed.len() < 2 || trimmed.first() != Some(&b'"') || trimmed.last() != Some(&b'"') {
+        return Err(Error::Type("must be a JSON string".into()));
+    }
+    let decoded = decode_bytes_zeroizing(&trimmed[1..trimmed.len() - 1])?;
+    if decoded.is_empty() {
+        return Err(Error::Empty("b64ut field must not be empty".into()));
+    }
+    Ok(decoded)
 }
 
 fn trim_json_ws(mut bytes: &[u8]) -> &[u8] {
@@ -119,9 +186,18 @@ impl B64 {
 
     /// Decode a raw JSON value token as a [`B64`].
     ///
-    /// Rejects non-string JSON tokens (`null`, numbers, booleans, objects,
-    /// arrays) and invalid `b64ut` with [`ErrorCode::Type`](crate::ErrorCode::Type).
+    /// Validates strict Coz 1.0 JSON syntax first
+    /// ([`ErrorCode::Json`](crate::ErrorCode::Json) /
+    /// [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate)), then rejects
+    /// non-string JSON tokens (`null`, numbers, booleans, objects, arrays),
+    /// JSON-escaped strings (`"\u0041A"`), and invalid `b64ut` with
+    /// [`ErrorCode::Type`](crate::ErrorCode::Type).
     pub fn decode_json_bytes(raw: &[u8]) -> Result<Self> {
+        crate::raw::check_json_value(raw)?;
+        Self::decode_json_bytes_prevalidated(raw)
+    }
+
+    pub(crate) fn decode_json_bytes_prevalidated(raw: &[u8]) -> Result<Self> {
         let trimmed = trim_json_ws(raw);
         if trimmed.len() < 2 || trimmed.first() != Some(&b'"') || trimmed.last() != Some(&b'"') {
             return Err(Error::Type("must be a JSON string".into()));
@@ -292,11 +368,20 @@ impl NonEmptyB64 {
 
     /// Decode a raw JSON value token as a [`NonEmptyB64`].
     ///
-    /// Non-string tokens (`null`, numbers, etc.) and invalid `b64ut` fail with
-    /// [`ErrorCode::Type`](crate::ErrorCode::Type); `""` fails with
+    /// Validates strict Coz 1.0 JSON syntax first
+    /// ([`ErrorCode::Json`](crate::ErrorCode::Json) /
+    /// [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate)), then rejects
+    /// non-string tokens (`null`, numbers, etc.), JSON-escaped strings
+    /// (`"\u0041A"`), and invalid `b64ut` with
+    /// [`ErrorCode::Type`](crate::ErrorCode::Type), and `""` with
     /// [`ErrorCode::Empty`](crate::ErrorCode::Empty).
     pub fn decode_json_bytes(raw: &[u8]) -> Result<Self> {
-        let b64 = B64::decode_json_bytes(raw)?;
+        crate::raw::check_json_value(raw)?;
+        Self::decode_json_bytes_prevalidated(raw)
+    }
+
+    pub(crate) fn decode_json_bytes_prevalidated(raw: &[u8]) -> Result<Self> {
+        let b64 = B64::decode_json_bytes_prevalidated(raw)?;
         b64.into_non_empty()
     }
 
@@ -614,8 +699,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_string_json_with_type_code() {
-        for raw in ["null", "5", "true", "false", "{}", "[]", "\""] {
+    fn rejects_non_string_json_with_type_code_and_invalid_json_with_json_code() {
+        for raw in ["null", "5", "true", "false", "{}", "[]", r#""\u0041A""#] {
             assert_eq!(
                 B64::decode_json_bytes(raw.as_bytes()).unwrap_err().code(),
                 ErrorCode::Type,
@@ -628,9 +713,64 @@ mod tests {
                 ErrorCode::Type,
                 "NonEmptyB64 raw={raw}"
             );
+            assert_eq!(
+                decode_json_bytes_zeroizing(raw.as_bytes())
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Type,
+                "zeroizing raw={raw}"
+            );
+        }
+        for raw in ["null", "5", "true", "false", "{}", "[]", "\""] {
             assert!(serde_json::from_str::<B64>(raw).is_err());
             assert!(serde_json::from_str::<NonEmptyB64>(raw).is_err());
         }
+        for bad_json in ["", "   ", "\"", "nope", "null 1", r#""AA" 1"#, "\"AA\n\""] {
+            assert_eq!(
+                B64::decode_json_bytes(bad_json.as_bytes())
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Json,
+                "B64 bad_json={bad_json:?}"
+            );
+            assert_eq!(
+                NonEmptyB64::decode_json_bytes(bad_json.as_bytes())
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Json,
+                "NonEmptyB64 bad_json={bad_json:?}"
+            );
+            assert_eq!(
+                decode_json_bytes_zeroizing(bad_json.as_bytes())
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::Json,
+                "zeroizing bad_json={bad_json:?}"
+            );
+        }
+        assert_eq!(
+            B64::decode_json_bytes(br#"{"a":1,"a":2}"#)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Duplicate
+        );
+        assert_eq!(
+            decode_json_bytes_zeroizing(br#""""#).unwrap_err().code(),
+            ErrorCode::Empty
+        );
+        assert_eq!(
+            decode_json_bytes_zeroizing(br#""AP8""#).unwrap().as_slice(),
+            &[0, 255]
+        );
+    }
+
+    #[test]
+    fn checked_encoded_len_overflow_boundary() {
+        let max_valid = (usize::MAX / 4) * 3 + 2;
+        assert_eq!(checked_encoded_len(0), Some(0));
+        assert_eq!(checked_encoded_len(max_valid), Some(usize::MAX));
+        assert_eq!(checked_encoded_len(max_valid + 1), None);
+        assert_eq!(checked_encoded_len(usize::MAX), None);
     }
 
     #[test]

@@ -1099,6 +1099,27 @@ fn ed448_std_os_rng_convenience_round_trip() {
     assert!(sk_ph.verifying_key().verify_coz(&rvk_ph).unwrap());
 }
 
+#[test]
+fn direct_verify_rejects_short_and_long_sig_and_pub_without_adapter() {
+    // Directly invoke `Ed448::verify` / `Ed448ph::verify` (bypassing `SigAdapter`)
+    // with a valid 57-byte pub and wrong-length sig (and vice versa) so a length
+    // guard mutation (`||` -> `&&`) cannot survive.
+    let prv = [0x44u8; 57];
+    let pub_key = Ed448::derive_public(&prv).unwrap();
+    let mut rng = DeterministicRng::new(0x1234);
+    let sig_pure = Ed448::sign_with_rng(&prv, b"len-check", &mut rng).unwrap();
+    let sig_ph = Ed448ph::sign_with_rng(&prv, b"len-check", &mut rng).unwrap();
+
+    for bad_sig in [&[][..], &sig_pure[..113], &[0u8; 115][..]] {
+        assert!(!Ed448::verify(&pub_key, b"len-check", bad_sig));
+        assert!(!Ed448ph::verify(&pub_key, b"len-check", bad_sig));
+    }
+    for bad_pub in [&[][..], &pub_key[..56], &[0u8; 58][..]] {
+        assert!(!Ed448::verify(bad_pub, b"len-check", &sig_pure));
+        assert!(!Ed448ph::verify(bad_pub, b"len-check", &sig_ph));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 

@@ -25,6 +25,8 @@ use core::marker::PhantomData;
 use rand_core::{CryptoRng, Rng};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "std")]
+use crate::alg::FallibleSysRng;
 use crate::alg::{
     AlgUse, HashAlgorithm, HmacHashAlgorithm, MIN_SYM_PRV_SIZE, SymmetricAlgorithm,
     b64_encoded_len, validate_alg_name,
@@ -34,6 +36,7 @@ use crate::coz::{Coz, DEFAULT_MAX_RVK_SIZE, Pay};
 use crate::error::{Error, Result};
 use crate::key::{Key, Thumbprint};
 use crate::raw;
+use crate::revoke::validate_revoke_size;
 use crate::timestamp::Timestamp;
 
 /// Compute the Coz 1.0 symmetric key thumbprint: `HMAC(prv, {"alg":"<alg>"})`.
@@ -251,7 +254,7 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
     /// when a creation timestamp is desired).
     pub fn generate_with_rng<R: Rng + CryptoRng>(rng: &mut R) -> Result<Self> {
         let () = Self::VALID_PARAMS;
-        let prv = Zeroizing::new(S::generate(rng)?);
+        let prv = S::generate(rng)?;
         let tmb = compute_symmetric_thumbprint::<S>(&prv)?;
         Ok(Self {
             prv,
@@ -269,9 +272,10 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
     #[cfg(feature = "std")]
     pub fn generate() -> Result<Self> {
         let () = Self::VALID_PARAMS;
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        let mut key = Self::generate_with_rng(&mut rng)?;
+        let res = Self::generate_with_rng(&mut rng);
+        let mut key = rng.finish(res)?;
         key.now = Some(now);
         Ok(key)
     }
@@ -328,7 +332,7 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
         };
         let mut sym = Self::from_bytes(prv.as_slice())?;
         if let Some(ref given_tmb) = key.tmb {
-            if !given_tmb.as_bytes().is_empty() && *given_tmb != sym.tmb {
+            if !given_tmb.as_bytes().is_empty() && !given_tmb.ct_eq(&sym.tmb) {
                 return Err(Error::ThumbprintMismatch {
                     expected: sym.tmb.to_b64(),
                     actual: given_tmb.to_b64(),
@@ -474,7 +478,7 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
             }
         }
         if let Some(ref pay_tmb) = pay.tmb {
-            if *pay_tmb != self.tmb {
+            if !pay_tmb.ct_eq(&self.tmb) {
                 return Err(Error::ThumbprintMismatch {
                     expected: self.tmb.to_b64(),
                     actual: pay_tmb.to_b64(),
@@ -486,6 +490,7 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
             Some(b) => raw::compact_object(b)?,
             None => pay.to_json_bytes()?,
         };
+        validate_revoke_size(pay, compacted.len())?;
         let cad = <S::Hash as HashAlgorithm>::hash(&compacted);
         if cad.is_empty() {
             return Err(Error::UnknownAlg(format!(
@@ -583,8 +588,9 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
         self.sign_pay_json_at(raw_pay, now)
     }
 
-    /// Sign `coz.pay` in place (updating `coz.pay` if `now` was non-zero and
-    /// setting `coz.sig`) at timestamp `now`.
+    /// Sign `coz.pay` in place (updating `coz.pay` if `now` was non-zero,
+    /// setting `coz.sig`, and clearing stale `can`, `cad`, and `czd`) at
+    /// timestamp `now`.
     pub fn sign_coz_at(&self, coz: &mut Coz, now: Timestamp) -> Result<()> {
         let Some(pay_bytes) = coz.pay.as_deref() else {
             return Err(Error::MissingPay);
@@ -592,6 +598,9 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
         let signed = self.sign_pay_json_at(pay_bytes, now)?;
         coz.pay = signed.pay;
         coz.sig = signed.sig;
+        coz.can = None;
+        coz.cad = None;
+        coz.czd = None;
         Ok(())
     }
 
@@ -638,9 +647,9 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
             }
         }
 
-        // 4–6. Compare `pay.tmb` against cached canonical symmetric `tmb`.
+        // 4–6. Compare `pay.tmb` against cached canonical symmetric `tmb` in constant time.
         if let Some(ref pay_tmb) = parsed.tmb {
-            if *pay_tmb != self.tmb {
+            if !pay_tmb.ct_eq(&self.tmb) {
                 return Err(Error::ThumbprintMismatch {
                     expected: self.tmb.to_b64(),
                     actual: pay_tmb.to_b64(),
@@ -667,9 +676,11 @@ impl<S: SymmetricAlgorithm> SymmetricKey<S> {
 
         // 9. Check `coz.czd` if given.
         if let Some(ref given_czd) = coz.czd {
-            let sig_bytes = coz.sig.as_ref().map_or(&[][..], NonEmptyB64::as_bytes);
+            let Some(sig) = coz.sig.as_ref() else {
+                return Err(Error::CzdMismatch);
+            };
             let cad_b64 = b64::encode(&cad);
-            let sig_b64 = b64::encode(sig_bytes);
+            let sig_b64 = sig.encode();
             let mut buf = Vec::with_capacity(20 + cad_b64.len() + sig_b64.len());
             buf.extend_from_slice(br#"{"cad":""#);
             buf.extend_from_slice(cad_b64.as_bytes());

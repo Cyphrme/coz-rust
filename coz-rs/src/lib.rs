@@ -122,7 +122,7 @@ pub use algs::hash::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256}
 #[cfg(feature = "sha2")]
 pub use algs::hash::{Sha224, Sha256, Sha384, Sha512};
 #[cfg(feature = "mldsa")]
-pub use algs::mldsa::Mldsa65Ed25519;
+pub use algs::mldsa::{Mldsa65Ed25519, Mldsa65Ed25519Signer};
 pub use b64::{B64, NonEmptyB64};
 // Re-export crypto primitives for downstream crates
 pub use ::digest as digest_traits;
@@ -147,3 +147,4 @@ pub use sha2;
 #[cfg(feature = "symmetric")]
 pub use symmetric::{SymmetricKey, compute_symmetric_thumbprint};
 pub use timestamp::{MAX_SAFE_TIMESTAMP, Timestamp};
+pub use zeroize;

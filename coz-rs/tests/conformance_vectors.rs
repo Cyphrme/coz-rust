@@ -298,8 +298,6 @@ fn timestamp_and_b64_conformance() {
         "1.0",
         "1.5",
         "1e2",
-        "01",
-        "+1",
         "9007199254740992",
         "null",
         r#""1623132000""#,
@@ -311,6 +309,14 @@ fn timestamp_and_b64_conformance() {
         assert!(
             serde_json::from_str::<Timestamp>(bad_ts).is_err(),
             "serde_json must reject timestamp {bad_ts}"
+        );
+    }
+    for bad_json_ts in ["01", "+1", "nope", ""] {
+        let err = Timestamp::parse_json_bytes(bad_json_ts.as_bytes()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Json, "bad_json_ts={bad_json_ts}");
+        assert!(
+            serde_json::from_str::<Timestamp>(bad_json_ts).is_err(),
+            "serde_json must reject invalid JSON timestamp {bad_json_ts}"
         );
     }
 
@@ -927,8 +933,8 @@ mod key_lifecycle {
 
         fn generate<R: rand_core::Rng + rand_core::CryptoRng>(
             rng: &mut R,
-        ) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
-            let mut prv = vec![0u8; 32];
+        ) -> coz_rs::Result<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>)> {
+            let mut prv = zeroize::Zeroizing::new(vec![0u8; 32]);
             rng.fill_bytes(&mut prv);
             let pub_k = Self::derive_public(&prv)?;
             Ok((prv, pub_k))

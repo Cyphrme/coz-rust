@@ -35,6 +35,19 @@ use crate::timestamp::Timestamp;
 /// Coz 1.0's `MaxRvkSize = 2048`. Pass `0` to disable the limit.
 pub const DEFAULT_MAX_RVK_SIZE: usize = 2048;
 
+/// Return `true` if `name` is one of the seven standard Coz 1.0 `pay` fields.
+///
+/// Standard fields must be set through their typed fields on [`Pay`] so
+/// signing policies (such as revocation checks, `alg`/`tmb` matching, and
+/// timestamp validation) cannot be bypassed via custom-field shadowing.
+#[must_use]
+const fn is_standard_pay_field(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"alg" | b"now" | b"tmb" | b"typ" | b"rvk" | b"msg" | b"dig"
+    )
+}
+
 // ============================================================================
 // Pay - Payload
 // ============================================================================
@@ -75,6 +88,9 @@ pub struct Pay {
 
     /// Order-preserving raw compacted JSON bytes for custom fields (`#![no_std]`).
     raw_custom: Vec<(String, Vec<u8>)>,
+
+    /// `O(log N)` index mapping custom field names to their slot in `raw_custom`.
+    custom_index: BTreeMap<String, usize>,
 
     /// Original top-level field order recorded by [`Pay::from_json_bytes`].
     can: Option<Vec<String>>,
@@ -153,15 +169,15 @@ impl Pay {
     /// Return `true` if a custom field with `name` is present.
     #[must_use]
     pub fn has_custom(&self, name: &str) -> bool {
-        self.raw_custom.iter().any(|(k, _)| k == name)
+        self.custom_index.contains_key(name)
     }
 
     /// Look up the raw compacted JSON bytes of a custom field by name.
     #[must_use]
     pub fn custom_field(&self, name: &str) -> Option<&[u8]> {
-        self.raw_custom
-            .iter()
-            .find(|(k, _)| k == name)
+        self.custom_index
+            .get(name)
+            .and_then(|&idx| self.raw_custom.get(idx))
             .map(|(_, v)| v.as_slice())
     }
 
@@ -169,15 +185,27 @@ impl Pay {
     ///
     /// Validates and compacts `raw_json` (enforcing UTF-8, RFC 8259 syntax,
     /// no lone surrogates, and no nested duplicates) while preserving exact
-    /// value spellings.
+    /// value spellings. Rejects the seven reserved standard Coz `pay` field
+    /// names (`alg`, `now`, `tmb`, `typ`, `rvk`, `msg`, `dig`) with
+    /// [`ErrorCode::Type`](crate::ErrorCode::Type) so typed signing and
+    /// revocation checks cannot be bypassed via custom-field shadowing.
     pub fn set_custom_raw(&mut self, name: impl Into<String>, raw_json: Vec<u8>) -> Result<()> {
-        let compacted = raw::compact_value(&raw_json)?;
         let name = name.into();
-        if let Some((_, existing)) = self.raw_custom.iter_mut().find(|(k, _)| *k == name) {
-            *existing = compacted;
-        } else {
-            self.raw_custom.push((name, compacted));
+        if is_standard_pay_field(&name) {
+            return Err(Error::Type(format!(
+                "/{name}: standard Coz pay field cannot be set as a custom field"
+            )));
         }
+        let compacted = raw::compact_value(&raw_json)?;
+        if let Some(&idx) = self.custom_index.get(&name) {
+            if let Some((_, existing)) = self.raw_custom.get_mut(idx) {
+                *existing = compacted;
+                return Ok(());
+            }
+        }
+        let idx = self.raw_custom.len();
+        self.raw_custom.push((name.clone(), compacted));
+        self.custom_index.insert(name, idx);
         Ok(())
     }
 
@@ -194,13 +222,18 @@ impl Pay {
 
     /// Remove a custom field by name, returning its raw compacted JSON bytes.
     pub fn remove_custom(&mut self, name: &str) -> Option<Vec<u8>> {
-        let pos = self.raw_custom.iter().position(|(k, _)| k == name)?;
-        Some(self.raw_custom.remove(pos).1)
+        let pos = self.custom_index.remove(name)?;
+        let (_, val) = self.raw_custom.remove(pos);
+        for (idx, (k, _)) in self.raw_custom.iter().enumerate().skip(pos) {
+            self.custom_index.insert(k.clone(), idx);
+        }
+        Some(val)
     }
 
     /// Remove all custom fields.
     pub fn clear_custom(&mut self) {
         self.raw_custom.clear();
+        self.custom_index.clear();
     }
 
     /// Strictly parse a Coz 1.0 `pay` JSON object using [`DEFAULT_MAX_RVK_SIZE`]
@@ -239,12 +272,12 @@ impl Pay {
                     pay.alg = Some(s);
                 },
                 "now" => {
-                    let ts = Timestamp::parse_json_bytes(&m.value)
+                    let ts = Timestamp::parse_json_bytes_prevalidated(&m.value)
                         .map_err(|e| with_pointer("/now", e))?;
                     pay.now = Some(ts.as_i64());
                 },
                 "tmb" => {
-                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                    let ne = NonEmptyB64::decode_json_bytes_prevalidated(&m.value)
                         .map_err(|e| with_pointer("/tmb", e))?;
                     pay.tmb = Some(Thumbprint::from_bytes(ne.into_bytes()));
                 },
@@ -254,7 +287,7 @@ impl Pay {
                     pay.typ = Some(s);
                 },
                 "rvk" => {
-                    let ts = Timestamp::parse_json_bytes(&m.value)
+                    let ts = Timestamp::parse_json_bytes_prevalidated(&m.value)
                         .map_err(|e| with_pointer("/rvk", e))?;
                     if ts.is_revoke() && max_rvk_size > 0 && input.len() > max_rvk_size {
                         return Err(Error::RevokeTooLarge {
@@ -270,12 +303,14 @@ impl Pay {
                     pay.msg = Some(s);
                 },
                 "dig" => {
-                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                    let ne = NonEmptyB64::decode_json_bytes_prevalidated(&m.value)
                         .map_err(|e| with_pointer("/dig", e))?;
                     pay.dig = Some(ne.into_bytes());
                 },
                 _ => {
                     if keep_custom {
+                        let idx = pay.raw_custom.len();
+                        pay.custom_index.insert(m.name.clone(), idx);
                         pay.raw_custom.push((m.name, m.value));
                     }
                 },
@@ -345,8 +380,14 @@ impl Pay {
             push_unique(String::from("dig"), v)?;
         }
 
-        // Order-preserving raw custom fields (validating each raw JSON value).
+        // Order-preserving raw custom fields (defense-in-depth standard-field
+        // rejection + raw JSON value validation).
         for (name, raw_val) in &self.raw_custom {
+            if is_standard_pay_field(name) {
+                return Err(Error::Type(format!(
+                    "/{name}: standard Coz pay field cannot be set as a custom field"
+                )));
+            }
             let compacted = raw::compact_value(raw_val)?;
             push_unique(name.clone(), compacted)?;
         }
@@ -524,10 +565,16 @@ impl Serialize for Coz {
 }
 
 impl<'de> Deserialize<'de> for Coz {
-    /// Strictly deserializes a Coz 1.0 envelope against [`Registry::standard`].
+    /// Strictly deserializes a Coz 1.0 envelope against [`Registry::standard`]
+    /// (cached via `OnceLock` when `std` is enabled).
+    ///
+    /// Note that `serde::Deserialize` buffers the raw JSON through
+    /// `Box<RawValue>`, which is not zeroized on drop. For envelopes carrying
+    /// an embedded private key (`key.prv`), prefer [`Coz::from_json_bytes`]
+    /// directly over a caller-managed zeroizing input slice.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        Coz::from_json_bytes(raw.get().as_bytes(), &Registry::standard())
+        Registry::with_standard(|reg| Coz::from_json_bytes(raw.get().as_bytes(), reg))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -550,51 +597,54 @@ impl Coz {
     /// - `cad`, `sig`, `czd`: `NonEmptyB64` (`Type` / `Empty`; missing allowed)
     /// - `key`: `null` -> `Type`, non-object -> `NotObject`, object ->
     ///   parsed and validated via [`Key::from_json_bytes`] against `registry`
+    ///   after cheap envelope fields (`pay`, `can`, `cad`, `sig`, `czd`) pass
+    ///   validation
     pub fn from_json_bytes(input: &[u8], registry: &Registry) -> Result<Self> {
-        let members = raw::zeroizing_members(input)?;
+        let spans = raw::member_spans(input)?;
         let mut coz = Self::default();
         let mut pay_not_object = false;
+        let mut key_slice: Option<&[u8]> = None;
 
-        for m in members.as_slice() {
+        for m in spans {
+            let raw_slice = input
+                .get(m.raw_range)
+                .ok_or_else(|| Error::Canonicalization("invalid member range".into()))?;
             match m.name.as_str() {
                 "pay" => {
-                    if m.value.first() != Some(&b'{') {
+                    if raw_slice.first() != Some(&b'{') {
                         pay_not_object = true;
                     } else {
-                        let raw_slice = input
-                            .get(m.raw_range.clone())
-                            .ok_or_else(|| Error::Canonicalization("invalid pay range".into()))?;
                         coz.pay = Some(raw_slice.to_vec());
                     }
                 },
                 "key" => {
-                    if m.value == b"null" {
+                    if raw_slice == b"null" {
                         return Err(Error::Type("/key: must not be null".into()));
                     }
-                    if m.value.first() != Some(&b'{') {
+                    if raw_slice.first() != Some(&b'{') {
                         return Err(Error::NotObject("/key: must be an object".into()));
                     }
-                    let parsed_key = Key::from_json_bytes(&m.value, registry)
-                        .map_err(|e| with_pointer("/key", e))?;
-                    coz.key = Some(parsed_key);
+                    // Defer cryptographic key consistency checks until cheap
+                    // envelope fields (especially `pay`) pass validation.
+                    key_slice = Some(raw_slice);
                 },
                 "can" => {
-                    let can = raw::decode_json_string_array(&m.value)
+                    let can = raw::decode_json_string_array(raw_slice)
                         .map_err(|e| with_pointer("/can", e))?;
                     coz.can = Some(can);
                 },
                 "cad" => {
-                    let cad = NonEmptyB64::decode_json_bytes(&m.value)
+                    let cad = NonEmptyB64::decode_json_bytes_prevalidated(raw_slice)
                         .map_err(|e| with_pointer("/cad", e))?;
                     coz.cad = Some(cad);
                 },
                 "sig" => {
-                    let sig = NonEmptyB64::decode_json_bytes(&m.value)
+                    let sig = NonEmptyB64::decode_json_bytes_prevalidated(raw_slice)
                         .map_err(|e| with_pointer("/sig", e))?;
                     coz.sig = Some(sig);
                 },
                 "czd" => {
-                    let czd = NonEmptyB64::decode_json_bytes(&m.value)
+                    let czd = NonEmptyB64::decode_json_bytes_prevalidated(raw_slice)
                         .map_err(|e| with_pointer("/czd", e))?;
                     coz.czd = Some(czd);
                 },
@@ -608,19 +658,82 @@ impl Coz {
             return Err(Error::NotObject("/pay: must be an object".into()));
         }
 
+        if let Some(raw_key) = key_slice {
+            let parsed_key =
+                Key::from_json_bytes(raw_key, registry).map_err(|e| with_pointer("/key", e))?;
+            coz.key = Some(parsed_key);
+        }
+
         Ok(coz)
     }
 
-    /// Convenience wrapper parsing a JSON string against [`Registry::standard`].
+    /// Convenience wrapper parsing a JSON string against [`Registry::standard`]
+    /// (cached via `OnceLock` when `std` is enabled).
     pub fn from_json(input: &str) -> Result<Self> {
-        Self::from_json_bytes(input.as_bytes(), &Registry::standard())
+        Registry::with_standard(|reg| Self::from_json_bytes(input.as_bytes(), reg))
     }
 
     /// Serialize this wire envelope to compact Coz 1.0 JSON bytes in canonical
     /// `Coz` field order (`pay`, `key`, `can`, `cad`, `sig`, `czd`), without
     /// escaping `<`, `>`, or `&`.
+    ///
+    /// Pre-sizes the output buffer to the exact serialized length and keeps it
+    /// wrapped in [`Zeroizing`] while building so serializing an envelope with
+    /// an embedded private `key.prv` never reallocates unzeroized copies on the
+    /// heap. If `self.key` carries private material, callers should wrap the
+    /// returned buffer in [`Zeroizing`].
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+        let pay_compacted = match self.pay.as_deref() {
+            Some(pay) => Some(raw::compact_object(pay)?),
+            None => None,
+        };
+        let key_bytes = match self.key.as_ref() {
+            Some(key) => Some(key.to_json_bytes()?),
+            None => None,
+        };
+        let cad_b64 = self.cad.as_ref().map(NonEmptyB64::encode);
+        let sig_b64 = self.sig.as_ref().map(NonEmptyB64::encode);
+        let czd_b64 = self.czd.as_ref().map(NonEmptyB64::encode);
+
+        // Compute exact capacity so the output Vec never reallocates after
+        // writing an embedded `key` that may contain `prv`.
+        let mut cap = 2usize; // `{}`
+        let mut field_count = 0usize;
+        let mut add_field = |key_len: usize, val_len: usize| {
+            if field_count > 0 {
+                cap += 1; // `,`
+            }
+            field_count += 1;
+            cap += key_len + 1 + val_len; // `"name":val`
+        };
+
+        if let Some(ref compacted) = pay_compacted {
+            add_field(5, compacted.len()); // `"pay"`
+        }
+        if let Some(ref key_buf) = key_bytes {
+            add_field(5, key_buf.len()); // `"key"`
+        }
+        if let Some(ref can) = self.can {
+            let mut can_len = 2usize; // `[]`
+            for (idx, item) in can.iter().enumerate() {
+                if idx > 0 {
+                    can_len += 1;
+                }
+                can_len += raw::encoded_json_string_len(item);
+            }
+            add_field(5, can_len); // `"can"`
+        }
+        if let Some(ref cad) = cad_b64 {
+            add_field(5, raw::encoded_json_string_len(cad)); // `"cad"`
+        }
+        if let Some(ref sig) = sig_b64 {
+            add_field(5, raw::encoded_json_string_len(sig)); // `"sig"`
+        }
+        if let Some(ref czd) = czd_b64 {
+            add_field(5, raw::encoded_json_string_len(czd)); // `"czd"`
+        }
+
+        let mut out = Zeroizing::new(Vec::with_capacity(cap));
         out.push(b'{');
         let mut first = true;
 
@@ -633,15 +746,13 @@ impl Coz {
             out.push(b':');
         };
 
-        if let Some(ref pay) = self.pay {
-            let compacted = raw::compact_object(pay)?;
+        if let Some(ref compacted) = pay_compacted {
             write_key(&mut out, "pay");
-            out.extend_from_slice(&compacted);
+            out.extend_from_slice(compacted);
         }
-        if let Some(ref key) = self.key {
-            let key_bytes = Zeroizing::new(key.to_json_bytes()?);
+        if let Some(ref key_buf) = key_bytes {
             write_key(&mut out, "key");
-            out.extend_from_slice(&key_bytes);
+            out.extend_from_slice(key_buf);
         }
         if let Some(ref can) = self.can {
             write_key(&mut out, "can");
@@ -654,21 +765,21 @@ impl Coz {
             }
             out.push(b']');
         }
-        if let Some(ref cad) = self.cad {
+        if let Some(ref cad) = cad_b64 {
             write_key(&mut out, "cad");
-            raw::encode_json_string(&cad.encode(), &mut out);
+            raw::encode_json_string(cad, &mut out);
         }
-        if let Some(ref sig) = self.sig {
+        if let Some(ref sig) = sig_b64 {
             write_key(&mut out, "sig");
-            raw::encode_json_string(&sig.encode(), &mut out);
+            raw::encode_json_string(sig, &mut out);
         }
-        if let Some(ref czd) = self.czd {
+        if let Some(ref czd) = czd_b64 {
             write_key(&mut out, "czd");
-            raw::encode_json_string(&czd.encode(), &mut out);
+            raw::encode_json_string(czd, &mut out);
         }
 
         out.push(b'}');
-        Ok(out)
+        Ok(core::mem::take(&mut *out))
     }
 
     /// Compute Coz 1.0 metadata (`can`, `cad`, optional `czd`, and `parsed`
@@ -732,15 +843,23 @@ impl Coz {
     }
 
     /// Compute metadata via [`Coz::meta`] and populate `self.can`,
-    /// `self.cad`, and `self.czd` in place (clearing `self.czd` when `sig` is
-    /// absent and never modifying `self.key`).
+    /// `self.cad`, and `self.czd` in place (never modifying `self.key`).
+    ///
+    /// If `self.cad` or `self.czd` is already populated, validates it against
+    /// the computed digest and fails atomically with
+    /// [`ErrorCode::CadMismatch`](crate::ErrorCode::CadMismatch) or
+    /// [`ErrorCode::CzdMismatch`](crate::ErrorCode::CzdMismatch) on mismatch
+    /// (including when `self.czd` is set without `self.sig`).
     pub fn apply_meta(&mut self, registry: &Registry) -> Result<Pay> {
         self.apply_meta_with_alg(registry, None)
     }
 
     /// Compute metadata via [`Coz::meta_with_alg`] and populate `self.can`,
-    /// `self.cad`, and `self.czd` in place (clearing `self.czd` when `sig` is
-    /// absent and never modifying `self.key`).
+    /// `self.cad`, and `self.czd` in place (never modifying `self.key`).
+    ///
+    /// Validates any pre-populated `self.cad` or `self.czd` before mutating
+    /// `self`, failing with [`ErrorCode::CadMismatch`](crate::ErrorCode::CadMismatch)
+    /// or [`ErrorCode::CzdMismatch`](crate::ErrorCode::CzdMismatch) on mismatch.
     pub fn apply_meta_with_alg(
         &mut self,
         registry: &Registry,
@@ -749,6 +868,19 @@ impl Coz {
         let meta = self.meta_with_alg(registry, alg_override)?;
         let cad = meta.cad.to_non_empty_b64()?;
         let czd = meta.czd.as_ref().map(Czd::to_non_empty_b64).transpose()?;
+
+        if let Some(ref given_cad) = self.cad {
+            if given_cad.as_bytes() != cad.as_bytes() {
+                return Err(Error::CadMismatch);
+            }
+        }
+        if let Some(ref given_czd) = self.czd {
+            match czd.as_ref() {
+                Some(expected_czd) if given_czd.as_bytes() == expected_czd.as_bytes() => {},
+                _ => return Err(Error::CzdMismatch),
+            }
+        }
+
         self.can = Some(meta.can);
         self.cad = Some(cad);
         self.czd = czd;
@@ -850,7 +982,8 @@ impl PayBuilder {
     }
 
     /// Build and sign the payload with `key` using `rng`, populating `alg` and
-    /// `tmb` from `key`.
+    /// `tmb` from `key` when unset (and enforcing mismatch errors if explicitly
+    /// set to conflicting values).
     pub fn sign_with_rng<A: SigningAlgorithm, R: Rng + CryptoRng>(
         mut self,
         key: &SigningKey<A>,
@@ -859,20 +992,29 @@ impl PayBuilder {
         if let Some(err) = self.err {
             return Err(err);
         }
-        self.pay.alg = Some(String::from(A::PARAMS.name));
-        self.pay.tmb = Some(key.thumbprint().clone());
+        if self.pay.alg.is_none() {
+            self.pay.alg = Some(String::from(A::PARAMS.name));
+        }
+        if self.pay.tmb.is_none() {
+            self.pay.tmb = Some(key.thumbprint().clone());
+        }
         key.sign_pay_raw_with_rng(&self.pay, rng)
     }
 
     /// Build and sign the payload with `key` using the OS CSPRNG, populating
-    /// `alg` and `tmb` from `key`.
+    /// `alg` and `tmb` from `key` when unset (and enforcing mismatch errors if
+    /// explicitly set to conflicting values).
     #[cfg(feature = "std")]
     pub fn sign<A: SigningAlgorithm>(mut self, key: &SigningKey<A>) -> Result<Coz> {
         if let Some(err) = self.err {
             return Err(err);
         }
-        self.pay.alg = Some(String::from(A::PARAMS.name));
-        self.pay.tmb = Some(key.thumbprint().clone());
+        if self.pay.alg.is_none() {
+            self.pay.alg = Some(String::from(A::PARAMS.name));
+        }
+        if self.pay.tmb.is_none() {
+            self.pay.tmb = Some(key.thumbprint().clone());
+        }
         key.sign_pay_raw(&self.pay)
     }
 }

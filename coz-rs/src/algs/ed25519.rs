@@ -33,12 +33,14 @@ use crate::error::{Error, Result};
 const ED25519_DOM2_PREFIX: &[u8] = b"SigEd25519 no Ed25519 collisions";
 
 /// Generate a fresh 32-byte Curve25519 seed `prv` and 32-byte `pub`.
-fn generate_keypair<R: Rng + CryptoRng>(rng: &mut R) -> (Vec<u8>, Vec<u8>) {
+fn generate_keypair<R: Rng + CryptoRng>(rng: &mut R) -> (Zeroizing<Vec<u8>>, Vec<u8>) {
     let mut seed = Zeroizing::new([0u8; 32]);
     rng.fill_bytes(&mut *seed);
     let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
     let vk = sk.verifying_key();
-    (seed.to_vec(), vk.to_bytes().to_vec())
+    let mut prv = Zeroizing::new(Vec::with_capacity(32));
+    prv.extend_from_slice(seed.as_slice());
+    (prv, vk.to_bytes().to_vec())
 }
 
 /// Derive the 32-byte Curve25519 public key from a 32-byte seed `prv`.
@@ -76,7 +78,7 @@ impl SigningAlgorithm for Ed25519 {
 
     type Hash = Sha512;
 
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         Ok(generate_keypair(rng))
     }
 
@@ -134,7 +136,7 @@ impl SigningAlgorithm for Ed25519ph {
 
     type Hash = Sha512;
 
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         Ok(generate_keypair(rng))
     }
 

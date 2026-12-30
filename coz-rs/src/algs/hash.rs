@@ -19,8 +19,16 @@ use alloc::vec::Vec;
 
 #[cfg(any(feature = "sha2", feature = "sha3"))]
 use digest::Digest;
-#[cfg(all(feature = "symmetric", any(feature = "sha3", feature = "blake3")))]
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(all(feature = "symmetric", any(feature = "sha2", feature = "sha3")))]
+use zeroize::Zeroize;
+#[cfg(any(
+    feature = "blake3",
+    all(
+        feature = "symmetric",
+        any(feature = "sha2", feature = "sha3", feature = "blake3")
+    )
+))]
+use zeroize::Zeroizing;
 
 #[cfg(all(
     feature = "symmetric",
@@ -29,8 +37,6 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::alg::HmacHashAlgorithm;
 #[cfg(any(feature = "sha2", feature = "sha3", feature = "blake3"))]
 use crate::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, HashStreamer};
-#[cfg(all(feature = "symmetric", any(feature = "sha2", feature = "sha3")))]
-use crate::error::Error;
 #[cfg(all(
     feature = "symmetric",
     any(feature = "sha2", feature = "sha3", feature = "blake3")
@@ -81,7 +87,7 @@ impl<const RATE: usize, const OUT_LEN: usize> HashStreamer for ShakeStreamer<RAT
 }
 
 #[cfg(feature = "blake3")]
-struct Blake3Streamer(blake3::Hasher);
+struct Blake3Streamer(Zeroizing<blake3::Hasher>);
 
 #[cfg(feature = "blake3")]
 impl HashStreamer for Blake3Streamer {
@@ -90,17 +96,68 @@ impl HashStreamer for Blake3Streamer {
     }
 
     fn finalize_box(self: Box<Self>) -> Vec<u8> {
-        self.0.finalize().as_bytes().to_vec()
+        let hash = Zeroizing::new(self.0.finalize());
+        hash.as_bytes().to_vec()
     }
 
     fn clone_box(&self) -> Box<dyn HashStreamer> {
-        Box::new(Self(self.0.clone()))
+        Box::new(Self(Zeroizing::new((*self.0).clone())))
     }
 }
 
 // ============================================================================
-// RFC 2104 HMAC helper for fixed-output XOF / BLAKE3 hashes
+// RFC 2104 zeroizing HMAC helpers
 // ============================================================================
+
+/// Compute RFC 2104 HMAC directly over a stack-allocated [`Digest`] hasher
+/// without intermediate heap allocations for key blocks or hash state.
+///
+/// Used for `SHA-2` and `SHA-3` built-in hashes so all key-derived material
+/// (`k_block`, `ipad`, `opad`, inner digest, and `Digest` state) is zeroized
+/// on drop.
+#[cfg(all(feature = "symmetric", any(feature = "sha2", feature = "sha3")))]
+fn rfc2104_hmac_digest<D: Digest, const BLOCK_SIZE: usize, const OUT_SIZE: usize>(
+    key: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
+    if key.len() > BLOCK_SIZE {
+        let mut hashed = D::digest(key);
+        let copy_len = hashed.len().min(BLOCK_SIZE);
+        k_block[..copy_len].copy_from_slice(&hashed[..copy_len]);
+        hashed.as_mut_slice().zeroize();
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
+    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    drop(k_block);
+
+    let mut inner_h = D::new();
+    inner_h.update(ipad.as_slice());
+    inner_h.update(data);
+    let mut inner = Zeroizing::new([0u8; OUT_SIZE]);
+    {
+        let mut digest = inner_h.finalize();
+        inner.copy_from_slice(&digest);
+        digest.as_mut_slice().zeroize();
+    }
+    drop(ipad);
+
+    let mut outer_h = D::new();
+    outer_h.update(opad.as_slice());
+    outer_h.update(inner.as_slice());
+    let out = outer_h.finalize().to_vec();
+    drop(inner);
+    drop(opad);
+
+    Ok(out)
+}
 
 /// Compute RFC 2104 HMAC using a hash's streaming interface and block size.
 ///
@@ -111,52 +168,59 @@ fn rfc2104_hmac<H: HashAlgorithm, const BLOCK_SIZE: usize>(
     key: &[u8],
     data: &[u8],
 ) -> Result<Vec<u8>> {
-    let mut k_block = [0u8; BLOCK_SIZE];
+    let mut k_block = Zeroizing::new([0u8; BLOCK_SIZE]);
     if key.len() > BLOCK_SIZE {
-        let hashed = Zeroizing::new(H::hash(key));
+        let hashed = Zeroizing::new(match H::new_streamer() {
+            Some(mut s) => {
+                s.update(key);
+                s.finalize_box()
+            },
+            None => H::hash(key),
+        });
         let copy_len = hashed.len().min(BLOCK_SIZE);
         k_block[..copy_len].copy_from_slice(&hashed[..copy_len]);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
 
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
+    let mut ipad = Zeroizing::new([0x36u8; BLOCK_SIZE]);
+    let mut opad = Zeroizing::new([0x5cu8; BLOCK_SIZE]);
     for i in 0..BLOCK_SIZE {
         ipad[i] ^= k_block[i];
         opad[i] ^= k_block[i];
     }
-    k_block.zeroize();
+    drop(k_block);
 
-    let inner = match H::new_streamer() {
+    let inner = Zeroizing::new(match H::new_streamer() {
         Some(mut s) => {
-            s.update(&ipad);
+            s.update(ipad.as_slice());
             s.update(data);
             s.finalize_box()
         },
         None => {
             let mut buf = Zeroizing::new(Vec::with_capacity(BLOCK_SIZE + data.len()));
-            buf.extend_from_slice(&ipad);
+            buf.extend_from_slice(ipad.as_slice());
             buf.extend_from_slice(data);
             H::hash(&buf)
         },
-    };
-    ipad.zeroize();
+    });
+    drop(ipad);
 
     let outer = match H::new_streamer() {
         Some(mut s) => {
-            s.update(&opad);
+            s.update(opad.as_slice());
             s.update(&inner);
             s.finalize_box()
         },
         None => {
             let mut buf = Zeroizing::new(Vec::with_capacity(BLOCK_SIZE + inner.len()));
-            buf.extend_from_slice(&opad);
+            buf.extend_from_slice(opad.as_slice());
             buf.extend_from_slice(&inner);
             H::hash(&buf)
         },
     };
-    opad.zeroize();
+    drop(inner);
+    drop(opad);
 
     Ok(outer)
 }
@@ -167,7 +231,7 @@ fn rfc2104_hmac<H: HashAlgorithm, const BLOCK_SIZE: usize>(
 
 #[cfg(feature = "sha2")]
 macro_rules! impl_sha2_hash {
-    ($(#[$meta:meta])* $name:ident, $inner:ty, $wire:literal, $size:literal) => {
+    ($(#[$meta:meta])* $name:ident, $inner:ty, $wire:literal, $size:literal, $block:literal) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct $name;
@@ -187,10 +251,7 @@ macro_rules! impl_sha2_hash {
         #[cfg(feature = "symmetric")]
         impl HmacHashAlgorithm for $name {
             fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-                let mut mac = <hmac::Hmac<$inner> as hmac::KeyInit>::new_from_slice(key)
-                    .map_err(|_| Error::InvalidKey("HMAC rejected key".into()))?;
-                hmac::Mac::update(&mut mac, data);
-                Ok(hmac::Mac::finalize(mac).into_bytes().to_vec())
+                rfc2104_hmac_digest::<$inner, $block, $size>(key, data)
             }
         }
     };
@@ -202,7 +263,8 @@ impl_sha2_hash!(
     Sha224,
     sha2::Sha224,
     "SHA-224",
-    28
+    28,
+    64
 );
 
 #[cfg(feature = "sha2")]
@@ -211,7 +273,8 @@ impl_sha2_hash!(
     Sha256,
     sha2::Sha256,
     "SHA-256",
-    32
+    32,
+    64
 );
 
 #[cfg(feature = "sha2")]
@@ -220,7 +283,8 @@ impl_sha2_hash!(
     Sha384,
     sha2::Sha384,
     "SHA-384",
-    48
+    48,
+    128
 );
 
 #[cfg(feature = "sha2")]
@@ -229,7 +293,8 @@ impl_sha2_hash!(
     Sha512,
     sha2::Sha512,
     "SHA-512",
-    64
+    64,
+    128
 );
 
 // ============================================================================
@@ -238,7 +303,7 @@ impl_sha2_hash!(
 
 #[cfg(feature = "sha3")]
 macro_rules! impl_sha3_hash {
-    ($(#[$meta:meta])* $name:ident, $inner:ty, $wire:literal, $size:literal) => {
+    ($(#[$meta:meta])* $name:ident, $inner:ty, $wire:literal, $size:literal, $block:literal) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct $name;
@@ -258,10 +323,7 @@ macro_rules! impl_sha3_hash {
         #[cfg(feature = "symmetric")]
         impl HmacHashAlgorithm for $name {
             fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-                let mut mac = <hmac::SimpleHmac<$inner> as hmac::KeyInit>::new_from_slice(key)
-                    .map_err(|_| Error::InvalidKey("HMAC rejected key".into()))?;
-                hmac::Mac::update(&mut mac, data);
-                Ok(hmac::Mac::finalize(mac).into_bytes().to_vec())
+                rfc2104_hmac_digest::<$inner, $block, $size>(key, data)
             }
         }
     };
@@ -273,7 +335,8 @@ impl_sha3_hash!(
     Sha3_224,
     sha3::Sha3_224,
     "SHA3-224",
-    28
+    28,
+    144
 );
 
 #[cfg(feature = "sha3")]
@@ -282,7 +345,8 @@ impl_sha3_hash!(
     Sha3_256,
     sha3::Sha3_256,
     "SHA3-256",
-    32
+    32,
+    136
 );
 
 #[cfg(feature = "sha3")]
@@ -291,7 +355,8 @@ impl_sha3_hash!(
     Sha3_384,
     sha3::Sha3_384,
     "SHA3-384",
-    48
+    48,
+    104
 );
 
 #[cfg(feature = "sha3")]
@@ -300,7 +365,8 @@ impl_sha3_hash!(
     Sha3_512,
     sha3::Sha3_512,
     "SHA3-512",
-    64
+    64,
+    72
 );
 
 /// SHAKE128 (`"SHAKE128"`, fixed 32-byte Coz default output).
@@ -385,7 +451,9 @@ impl HashAlgorithm for Blake3 {
     }
 
     fn new_streamer() -> Option<Box<dyn HashStreamer>> {
-        Some(Box::new(Blake3Streamer(blake3::Hasher::new())))
+        Some(Box::new(Blake3Streamer(Zeroizing::new(
+            blake3::Hasher::new(),
+        ))))
     }
 }
 

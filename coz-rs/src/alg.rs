@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::TypeId;
 use core::convert::Infallible;
 use core::fmt;
 use core::marker::PhantomData;
@@ -25,6 +26,8 @@ use core::str::FromStr;
 
 use rand_core::{CryptoRng, Rng, TryCryptoRng, TryRng};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 
@@ -646,10 +649,23 @@ pub trait HashAlgorithm: Send + Sync + 'static {
 }
 
 /// Open trait for hash algorithms that support HMAC computation (needed for
-/// symmetric key thumbprints).
+/// symmetric key thumbprints and HMAC verification).
 pub trait HmacHashAlgorithm: HashAlgorithm {
     /// Compute `HMAC(Self, key, data)`.
     fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>>;
+
+    /// Verify `HMAC(Self, key, data)` against `tag` in constant time.
+    ///
+    /// Returns `false` if HMAC computation fails, lengths differ, or tag bytes
+    /// do not match.
+    #[must_use]
+    fn verify_hmac(key: &[u8], data: &[u8], tag: &[u8]) -> bool {
+        let Ok(expected) = Self::hmac(key, data) else {
+            return false;
+        };
+        let expected = Zeroizing::new(expected);
+        bool::from(expected.as_slice().ct_eq(tag))
+    }
 }
 
 /// Open trait for asymmetric Coz signing algorithms.
@@ -669,7 +685,10 @@ pub trait SigningAlgorithm: Send + Sync + 'static {
     type Hash: HashAlgorithm;
 
     /// Generate a fresh `(prv, pub)` key pair using `rng`.
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)>;
+    ///
+    /// Returns private key bytes wrapped in [`Zeroizing`] so secret material
+    /// is wiped on drop by construction.
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)>;
 
     /// Derive the public key bytes from private key bytes.
     fn derive_public(prv: &[u8]) -> Result<Vec<u8>>;
@@ -720,15 +739,17 @@ pub trait SigningAlgorithm: Send + Sync + 'static {
     /// Sign canonical digest `cad` with private key `prv` using the OS CSPRNG.
     #[cfg(feature = "std")]
     fn sign(prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        Self::sign_with_rng(prv, cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = Self::sign_with_rng(prv, cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Sign `cad` using the OS CSPRNG, optionally reusing pre-derived `pub_key`.
     #[cfg(feature = "std")]
     fn sign_with_pub(prv: &[u8], pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        Self::sign_with_pub_and_rng(prv, pub_key, cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = Self::sign_with_pub_and_rng(prv, pub_key, cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Verify signature `sig` over canonical digest `cad` with `pub_key`.
@@ -749,14 +770,17 @@ pub trait SymmetricAlgorithm: Send + Sync + 'static {
     type Hash: HmacHashAlgorithm;
 
     /// Generate a fresh high-entropy secret key of `Self::PARAMS.prv_size` bytes.
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<Vec<u8>> {
+    ///
+    /// Returns key bytes wrapped in [`Zeroizing`] so secret material is wiped
+    /// on drop by construction.
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<Zeroizing<Vec<u8>>> {
         if Self::PARAMS.prv_size < MIN_SYM_PRV_SIZE {
             return Err(Error::InvalidKey(format!(
                 "{}: prv_size must be at least {MIN_SYM_PRV_SIZE} bytes",
                 Self::PARAMS.name
             )));
         }
-        let mut prv = alloc::vec![0u8; Self::PARAMS.prv_size];
+        let mut prv = Zeroizing::new(alloc::vec![0u8; Self::PARAMS.prv_size]);
         rng.fill_bytes(&mut prv);
         Ok(prv)
     }
@@ -765,6 +789,10 @@ pub trait SymmetricAlgorithm: Send + Sync + 'static {
     fn sign(prv: &[u8], cad: &[u8]) -> Result<Vec<u8>>;
 
     /// Verify signature `sig` over `cad` using secret key `prv`.
+    ///
+    /// Implementations MUST compare authentication tags in constant time
+    /// (for example via [`HmacHashAlgorithm::verify_hmac`] or
+    /// `subtle::ConstantTimeEq`) to avoid MAC forgery timing side channels.
     fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool;
 }
 
@@ -803,8 +831,92 @@ impl TryRng for DynRngAdapter<'_> {
 
 impl TryCryptoRng for DynRngAdapter<'_> {}
 
+/// Non-panicking `std` CSPRNG adapter over [`getrandom::fill`].
+///
+/// On a healthy OS, every byte comes directly from `getrandom::fill`. If the
+/// OS entropy source fails, the first error is latched and deterministic
+/// SplitMix64 bytes are returned solely so any internal rejection-sampling loop
+/// (including P-521's 66-byte `< order` loop) terminates cleanly; callers MUST
+/// call [`FallibleSysRng::finish`] or [`FallibleSysRng::check`] before
+/// returning so no fallback output can ever escape.
+#[cfg(feature = "std")]
+pub(crate) struct FallibleSysRng {
+    err: Option<getrandom::Error>,
+    fallback_state: u64,
+}
+
+#[cfg(feature = "std")]
+impl FallibleSysRng {
+    pub(crate) const fn new() -> Self {
+        Self {
+            err: None,
+            fallback_state: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if let Some(err) = self.err {
+            return Err(Error::InvalidKey(format!("OS CSPRNG unavailable: {err}")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish<T>(self, res: Result<T>) -> Result<T> {
+        if let Some(err) = self.err {
+            drop(res);
+            return Err(Error::InvalidKey(format!("OS CSPRNG unavailable: {err}")));
+        }
+        res
+    }
+
+    fn next_fallback_u64(&mut self) -> u64 {
+        self.fallback_state = self.fallback_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.fallback_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+#[cfg(feature = "std")]
+impl TryRng for FallibleSysRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> core::result::Result<u32, Infallible> {
+        let mut buf = [0u8; 4];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> core::result::Result<u64, Infallible> {
+        let mut buf = [0u8; 8];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Infallible> {
+        if self.err.is_none() {
+            match getrandom::fill(dst) {
+                Ok(()) => return Ok(()),
+                Err(e) => self.err = Some(e),
+            }
+        }
+        for chunk in dst.chunks_mut(8) {
+            let word = self.next_fallback_u64().to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "std")]
+impl TryCryptoRng for FallibleSysRng {}
+
 /// Object-safe dynamic view of a [`HashAlgorithm`].
 pub trait DynHashAlg: Send + Sync {
+    /// Concrete [`TypeId`] of the underlying [`HashAlgorithm`] type.
+    fn type_id(&self) -> TypeId;
+
     /// Normative algorithm parameters.
     fn params(&self) -> AlgParams;
 
@@ -819,6 +931,10 @@ pub trait DynHashAlg: Send + Sync {
 
     /// Compute `HMAC(self, key, data)` if this hash supports HMAC.
     fn hmac(&self, key: &[u8], data: &[u8]) -> Option<Result<Vec<u8>>>;
+
+    /// Verify `HMAC(self, key, data)` against `tag` in constant time if this
+    /// hash supports HMAC.
+    fn verify_hmac(&self, key: &[u8], data: &[u8], tag: &[u8]) -> Option<bool>;
 }
 
 /// Object-safe dynamic view of an asymmetric [`SigningAlgorithm`].
@@ -827,7 +943,7 @@ pub trait DynSigAlg: Send + Sync {
     fn params(&self) -> AlgParams;
 
     /// Generate a fresh `(prv, pub)` key pair using a cryptographic RNG.
-    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Vec<u8>, Vec<u8>)>;
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)>;
 
     /// Derive the public key bytes from `prv`.
     fn derive_public(&self, prv: &[u8]) -> Result<Vec<u8>>;
@@ -854,15 +970,17 @@ pub trait DynSigAlg: Send + Sync {
     /// Sign canonical digest `cad` with `prv` using the OS CSPRNG.
     #[cfg(feature = "std")]
     fn sign(&self, prv: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        self.sign_with_rng(prv, cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_with_rng(prv, cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Sign `cad` using the OS CSPRNG, reusing pre-derived `pub_key`.
     #[cfg(feature = "std")]
     fn sign_with_pub(&self, prv: &[u8], pub_key: &[u8], cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        self.sign_with_pub_and_rng(prv, pub_key, cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_with_pub_and_rng(prv, pub_key, cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Verify signature `sig` over `cad` with `pub_key`.
@@ -875,7 +993,7 @@ pub trait DynSymAlg: Send + Sync {
     fn params(&self) -> AlgParams;
 
     /// Generate a fresh secret key using a cryptographic RNG.
-    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Vec<u8>>;
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Zeroizing<Vec<u8>>>;
 
     /// Compute the HMAC used for symmetric key thumbprints.
     fn hmac(&self, key: &[u8], data: &[u8]) -> Result<Vec<u8>>;
@@ -890,6 +1008,10 @@ pub trait DynSymAlg: Send + Sync {
 struct HashAdapter<H: HashAlgorithm>(PhantomData<fn() -> H>);
 
 impl<H: HashAlgorithm> DynHashAlg for HashAdapter<H> {
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<H>()
+    }
+
     fn params(&self) -> AlgParams {
         H::PARAMS
     }
@@ -909,11 +1031,19 @@ impl<H: HashAlgorithm> DynHashAlg for HashAdapter<H> {
     fn hmac(&self, _key: &[u8], _data: &[u8]) -> Option<Result<Vec<u8>>> {
         None
     }
+
+    fn verify_hmac(&self, _key: &[u8], _data: &[u8], _tag: &[u8]) -> Option<bool> {
+        None
+    }
 }
 
 struct HmacHashAdapter<H: HmacHashAlgorithm>(PhantomData<fn() -> H>);
 
 impl<H: HmacHashAlgorithm> DynHashAlg for HmacHashAdapter<H> {
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<H>()
+    }
+
     fn params(&self) -> AlgParams {
         H::PARAMS
     }
@@ -933,6 +1063,10 @@ impl<H: HmacHashAlgorithm> DynHashAlg for HmacHashAdapter<H> {
     fn hmac(&self, key: &[u8], data: &[u8]) -> Option<Result<Vec<u8>>> {
         Some(H::hmac(key, data))
     }
+
+    fn verify_hmac(&self, key: &[u8], data: &[u8], tag: &[u8]) -> Option<bool> {
+        Some(H::verify_hmac(key, data, tag))
+    }
 }
 
 struct SigAdapter<A: SigningAlgorithm>(PhantomData<fn() -> A>);
@@ -942,7 +1076,7 @@ impl<A: SigningAlgorithm> DynSigAlg for SigAdapter<A> {
         A::PARAMS
     }
 
-    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         let mut adapter = DynRngAdapter(rng);
         A::generate(&mut adapter)
     }
@@ -1017,7 +1151,7 @@ impl<S: SymmetricAlgorithm> DynSymAlg for SymAdapter<S> {
         S::PARAMS
     }
 
-    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Vec<u8>> {
+    fn generate(&self, rng: &mut dyn DynCryptoRng) -> Result<Zeroizing<Vec<u8>>> {
         let mut adapter = DynRngAdapter(rng);
         S::generate(&mut adapter)
     }
@@ -1156,6 +1290,30 @@ impl Registry {
         reg
     }
 
+    /// Return a lazily initialized, cached reference to [`Registry::standard`].
+    ///
+    /// Avoids constructing a fresh `Registry` on repeated convenience calls
+    /// (such as `serde::Deserialize` for [`Key`](crate::Key) or
+    /// [`Coz`](crate::Coz)).
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn standard_cached() -> &'static Self {
+        static STANDARD: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+        STANDARD.get_or_init(Self::standard)
+    }
+
+    pub(crate) fn with_standard<T>(f: impl FnOnce(&Self) -> T) -> T {
+        #[cfg(feature = "std")]
+        {
+            f(Self::standard_cached())
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let reg = Self::standard();
+            f(&reg)
+        }
+    }
+
     #[cfg(all(
         feature = "symmetric",
         any(feature = "sha2", feature = "sha3", feature = "blake3")
@@ -1278,6 +1436,12 @@ impl Registry {
                 p.name, p.hash
             )));
         };
+        if reg_hash.type_id() != TypeId::of::<A::Hash>() {
+            return Err(Error::UnknownAlg(format!(
+                "signing alg `{}` associated hash type disagrees with registered hash `{}`",
+                p.name, p.hash
+            )));
+        }
         if p.hash_size != reg_hash.params().hash_size || p.hash_size != A::Hash::PARAMS.hash_size {
             return Err(Error::UnknownAlg(format!(
                 "signing alg `{}` hash_size {} disagrees with hash `{}` size {}",
@@ -1345,6 +1509,12 @@ impl Registry {
                 p.name, p.hash
             )));
         };
+        if reg_hash.type_id() != TypeId::of::<S::Hash>() {
+            return Err(Error::UnknownAlg(format!(
+                "symmetric alg `{}` associated hash type disagrees with registered hash `{}`",
+                p.name, p.hash
+            )));
+        }
         if !reg_hash.supports_hmac() {
             return Err(Error::UnknownAlg(format!(
                 "symmetric alg `{}` hash `{}` does not support HMAC",
@@ -2202,8 +2372,8 @@ mod tests {
 
         type Hash = DummyHash;
 
-        fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            let mut prv = vec![0u8; 8];
+        fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            let mut prv = Zeroizing::new(vec![0u8; 8]);
             rng.fill_bytes(&mut prv);
             let pub_k = Self::derive_public(&prv)?;
             Ok((prv, pub_k))
@@ -2352,8 +2522,8 @@ mod tests {
 
         type Hash = DummyHash;
 
-        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            Ok((vec![0; 8], vec![0; 8]))
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            Ok((Zeroizing::new(vec![0; 8]), vec![0; 8]))
         }
 
         fn derive_public(_: &[u8]) -> Result<Vec<u8>> {
@@ -2385,8 +2555,8 @@ mod tests {
 
         type Hash = DummyHash;
 
-        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            Ok((vec![0; 8], vec![0; 8]))
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            Ok((Zeroizing::new(vec![0; 8]), vec![0; 8]))
         }
 
         fn derive_public(_: &[u8]) -> Result<Vec<u8>> {
@@ -2421,8 +2591,8 @@ mod tests {
 
         type Hash = DummyHash;
 
-        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            Ok((vec![0; 8], vec![0; 8]))
+        fn generate<R: Rng + CryptoRng>(_: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            Ok((Zeroizing::new(vec![0; 8]), vec![0; 8]))
         }
 
         fn derive_public(_: &[u8]) -> Result<Vec<u8>> {
@@ -2763,5 +2933,36 @@ mod tests {
             is_symmetric: false,
         };
         assert_valid_hash_params(bad);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fallible_sys_rng_fallback_terminates_p521_rejection_loop_and_returns_err() {
+        for prefix_len in [0usize, 1, 16, 32, 64] {
+            let mut rng = FallibleSysRng {
+                err: Some(getrandom::Error::UNSUPPORTED),
+                fallback_state: 0x9e37_79b9_7f4a_7c15,
+            };
+            let mut prefix = alloc::vec![0u8; prefix_len];
+            rng.try_fill_bytes(&mut prefix).unwrap();
+
+            // Simulate P-521's 66-byte `< order` rejection loop (`bytes[0] < 2`).
+            let mut buf = [0u8; 66];
+            let mut draws = 0usize;
+            loop {
+                draws += 1;
+                rng.try_fill_bytes(&mut buf).unwrap();
+                if buf[0] < 2 {
+                    break;
+                }
+                assert!(
+                    draws < 2048,
+                    "fallback RNG failed to terminate P-521 rejection loop after {prefix_len}-byte prefix"
+                );
+            }
+
+            let res: Result<u8> = rng.finish(Ok(42));
+            assert_eq!(res.unwrap_err().code(), crate::ErrorCode::Key);
+        }
     }
 }

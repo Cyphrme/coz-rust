@@ -50,10 +50,12 @@ fuzz_target!(|data: &[u8]| {
                 ErrorCode::ALL.contains(&code) && !code.as_str().is_empty(),
                 "error `{err}` returned non-canonical code {code:?}"
             );
-            assert_eq!(
-                code,
-                ErrorCode::Timestamp,
-                "Timestamp parse error must map to ErrorCode::Timestamp: {err}"
+            assert!(
+                matches!(
+                    code,
+                    ErrorCode::Timestamp | ErrorCode::Json | ErrorCode::Duplicate
+                ),
+                "Timestamp parse error must map to Timestamp, Json, or Duplicate: {err}"
             );
         },
     }

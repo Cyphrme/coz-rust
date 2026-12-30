@@ -148,21 +148,23 @@ impl SigningAlgorithm for Bls12_381 {
 
     type Hash = Sha256;
 
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         let mut ikm = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(&mut *ikm);
         let sk = SecretKey::key_gen(&*ikm, &[]).map_err(|_| {
             Error::InvalidKey(format!("{}: key generation failed", Self::PARAMS.name))
         })?;
-        let prv = Zeroizing::new(sk.to_bytes());
-        if !is_scalar_in_range(&prv) {
+        let prv_arr = Zeroizing::new(sk.to_bytes());
+        if !is_scalar_in_range(&prv_arr) {
             return Err(Error::InvalidKey(format!(
                 "{}: generated scalar out of range",
                 Self::PARAMS.name
             )));
         }
+        let mut prv = Zeroizing::new(Vec::with_capacity(Self::PARAMS.prv_size));
+        prv.extend_from_slice(prv_arr.as_slice());
         let pub_bytes = sk.sk_to_pk().to_bytes();
-        Ok((prv.to_vec(), pub_bytes.to_vec()))
+        Ok((prv, pub_bytes.to_vec()))
     }
 
     fn derive_public(prv: &[u8]) -> Result<Vec<u8>> {

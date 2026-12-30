@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, coz-1.0]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, coz-1.0]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,26 +15,44 @@ env:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        toolchain: ["1.88.0", stable]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (${{ matrix.toolchain }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build
-        run: cargo build --verbose
+      - name: Check no_std minimal (sha2)
+        run: cargo check -p coz-rs --no-default-features --features "sha2"
 
-      - name: Run tests
-        run: cargo test --verbose
+      - name: Check no-hash std
+        run: cargo check -p coz-rs --no-default-features --features "std"
 
-      - name: Clippy
-        run: cargo clippy -- -D warnings
+      - name: Test default (pure Rust)
+        run: cargo test -p coz-rs
+
+      - name: Test all features and doctests
+        run: |
+          cargo test -p coz-rs --all-features
+          cargo test -p coz-rs --all-features --doc
+
+      - name: Clippy (all targets, all features)
+        run: cargo clippy -p coz-rs --all-targets --all-features -- -D warnings
+
+      - name: Rustdoc warnings check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc -p coz-rs --no-deps --all-features
 
   fmt:
     runs-on: ubuntu-latest
@@ -39,7 +60,28 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          components: rustfmt
 
       - name: Check formatting
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
+
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Generate Cargo.lock
+        run: cargo generate-lockfile
+
+      - name: Security audit (RustSec)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

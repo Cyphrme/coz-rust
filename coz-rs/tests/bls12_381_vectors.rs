@@ -575,6 +575,55 @@ fn std_key_generate_sign_and_revoke() {
     assert_eq!(sk.sign(b"nope").unwrap_err().code(), ErrorCode::Revoked);
 }
 
+#[test]
+fn mutant_killers_and_adversarial_point_boundaries() {
+    // 1. Scalar d = 5 produces a valid compressed G2 pub whose first byte is
+    //    exactly 0x80 (COMPRESSED_FLAG only, zero sort/infinity/coord bits),
+    //    catching `==` vs `!=` and `&` vs `|` mutations on COMPRESSED_FLAG.
+    let mut d5 = [0u8; 32];
+    d5[31] = 5;
+    let pub_d5 = Bls12_381::derive_public(&d5).unwrap();
+    assert_eq!(pub_d5[0], 0x80, "d = 5 G2 pub[0] must be exact 0x80");
+    assert!(Bls12_381::check_public(&pub_d5).is_ok());
+    let mut rng = SeedRng::new([0x55u8; 32]);
+    let sig_d5 = Bls12_381::sign_with_rng(&d5, b"d5-boundary", &mut rng).unwrap();
+    assert!(Bls12_381::verify(&pub_d5, b"d5-boundary", &sig_d5));
+
+    // 2. Empty slices must be rejected cleanly without indexing sig[0]/pub[0]
+    //    (kills `||` -> `&&` mutant in `parse_signature`).
+    assert_eq!(
+        Bls12_381::check_public(&[]).unwrap_err().code(),
+        ErrorCode::Key
+    );
+    assert!(!Bls12_381::verify(&[], b"d5-boundary", &sig_d5));
+    assert!(!Bls12_381::verify(&pub_d5, b"d5-boundary", &[]));
+
+    // 3. G2 point with x_c1 = 0 < p and x_c0 = p (non-canonical modulus in low limb).
+    let fp_modulus: [u8; 48] = [
+        0x1a, 0x01, 0x11, 0xea, 0x39, 0x7f, 0xe6, 0x9a, 0x4b, 0x1b, 0xa7, 0xb6, 0x43, 0x4b, 0xac,
+        0xd7, 0x64, 0x77, 0x4b, 0x84, 0xf3, 0x85, 0x12, 0xbf, 0x67, 0x30, 0xd2, 0xa0, 0xf6, 0xb0,
+        0xf6, 0x24, 0x1e, 0xab, 0xff, 0xfe, 0xb1, 0x53, 0xff, 0xff, 0xb9, 0xfe, 0xff, 0xff, 0xff,
+        0xff, 0xaa, 0xab,
+    ];
+    let mut g2_xc0_eq_p = [0u8; 96];
+    g2_xc0_eq_p[0] = 0x80; // compressed, x_c1 = 0 < p
+    g2_xc0_eq_p[48..96].copy_from_slice(&fp_modulus);
+    assert_eq!(
+        Bls12_381::check_public(&g2_xc0_eq_p).unwrap_err().code(),
+        ErrorCode::Key
+    );
+    assert!(!Bls12_381::verify(&g2_xc0_eq_p, b"d5-boundary", &sig_d5));
+
+    // 4. G1 order-3 cofactor points (0, +2) and (0, -2) on y^2 = x^3 + 4:
+    //    on-curve and non-infinity, but outside prime-order-r subgroup.
+    let mut g1_order3_pos = [0u8; 48];
+    g1_order3_pos[0] = 0x80;
+    let mut g1_order3_neg = [0u8; 48];
+    g1_order3_neg[0] = 0xa0;
+    assert!(!Bls12_381::verify(&pub_d5, b"d5-boundary", &g1_order3_pos));
+    assert!(!Bls12_381::verify(&pub_d5, b"d5-boundary", &g1_order3_neg));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 

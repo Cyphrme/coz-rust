@@ -123,6 +123,7 @@ impl Drop for ZeroizingWide {
 /// Uses [`Scalar::from_bytes_mod_order_wide`] (constant-time wide reduction)
 /// rather than `Scalar::from_bytes_mod_order` (which uses `rem_vartime`), and
 /// wraps all secret temporaries in [`Zeroizing`].
+#[allow(clippy::op_ref)] // Borrow secret scalar `&*a` without copying out of `Zeroizing`.
 fn expand_seed(
     seed: &[u8; ED448_PRV_SIZE],
 ) -> (
@@ -146,7 +147,7 @@ fn expand_seed(
     let mut prefix = Zeroizing::new([0u8; ED448_PRV_SIZE]);
     prefix.copy_from_slice(&expanded[ED448_PRV_SIZE..ED448_SIG_SIZE]);
 
-    let pub_bytes = (EdwardsPoint::GENERATOR * *a).compress().0;
+    let pub_bytes = (&EdwardsPoint::GENERATOR * &*a).compress().0;
     (a, prefix, pub_bytes)
 }
 
@@ -203,11 +204,13 @@ fn decode_scalar_lt_l(bytes: &[u8]) -> Option<Scalar> {
 }
 
 /// Generate a fresh 57-byte Curve448 seed `prv` and 57-byte `pub`.
-fn generate_keypair<R: Rng + CryptoRng>(rng: &mut R) -> (Vec<u8>, Vec<u8>) {
+fn generate_keypair<R: Rng + CryptoRng>(rng: &mut R) -> (Zeroizing<Vec<u8>>, Vec<u8>) {
     let mut seed = Zeroizing::new([0u8; ED448_PRV_SIZE]);
     rng.fill_bytes(&mut *seed);
     let (_a, _prefix, pub_bytes) = expand_seed(&seed);
-    (seed.to_vec(), pub_bytes.to_vec())
+    let mut prv = Zeroizing::new(Vec::with_capacity(ED448_PRV_SIZE));
+    prv.extend_from_slice(seed.as_slice());
+    (prv, pub_bytes.to_vec())
 }
 
 /// Derive the 57-byte Curve448 public key from a 57-byte seed `prv`.
@@ -231,6 +234,7 @@ fn check_ed448_public(alg_name: &str, pub_key: &[u8]) -> Result<()> {
 
 /// Deterministic RFC 8032 signing for `Ed448` (`ph = false`) and `Ed448ph`
 /// (`ph = true`) with an empty context.
+#[allow(clippy::op_ref)] // Borrow secret scalars without copying out of `Zeroizing`.
 fn sign_ed448(alg_name: &str, prv: &[u8], cad: &[u8], ph: bool) -> Result<Vec<u8>> {
     let seed = seed_from_slice(alg_name, prv)?;
     let (a, prefix, pub_bytes) = expand_seed(&seed);
@@ -250,7 +254,7 @@ fn sign_ed448(alg_name: &str, prv: &[u8], cad: &[u8], ph: bool) -> Result<Vec<u8
         r_wide.0.as_mut_slice(),
     );
     let r = Zeroizing::new(Scalar::from_bytes_mod_order_wide(&r_wide.0));
-    let r_bytes = (EdwardsPoint::GENERATOR * *r).compress().0;
+    let r_bytes = (&EdwardsPoint::GENERATOR * &*r).compress().0;
 
     let mut k_wide = [0u8; ED448_SIG_SIZE];
     shake256_into(
@@ -259,7 +263,8 @@ fn sign_ed448(alg_name: &str, prv: &[u8], cad: &[u8], ph: bool) -> Result<Vec<u8
     );
     let k = Scalar::from_bytes_mod_order_wide(&WideScalarBytes::from(k_wide));
 
-    let s = *r + k * *a;
+    let ka = Zeroizing::new(&k * &*a);
+    let s = &*r + &*ka;
     let s_bytes = s.to_bytes_rfc_8032();
 
     let mut sig = Vec::with_capacity(ED448_SIG_SIZE);
@@ -324,7 +329,7 @@ impl SigningAlgorithm for Ed448 {
 
     type Hash = Shake256;
 
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         Ok(generate_keypair(rng))
     }
 
@@ -359,7 +364,7 @@ impl SigningAlgorithm for Ed448ph {
 
     type Hash = Shake256;
 
-    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn generate<R: Rng + CryptoRng>(rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         Ok(generate_keypair(rng))
     }
 

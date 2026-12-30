@@ -21,19 +21,8 @@ mod sha2_suite {
     use rand_core::{TryCryptoRng, TryRng};
 
     // ========================================================================
-    // Constant-time slice equality and deterministic test CSPRNG
+    // Deterministic test CSPRNG
     // ========================================================================
-
-    fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
-    }
 
     struct DeterministicTestRng(u64);
 
@@ -96,7 +85,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -119,7 +108,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha512 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -143,7 +132,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -168,7 +157,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -265,7 +254,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -288,7 +277,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -311,7 +300,7 @@ mod sha2_suite {
         }
 
         fn verify(prv: &[u8], cad: &[u8], sig: &[u8]) -> bool {
-            Self::sign(prv, cad).is_ok_and(|expected| ct_eq(&expected, sig))
+            <Sha256 as HmacHashAlgorithm>::verify_hmac(prv, cad, sig)
         }
     }
 
@@ -1113,13 +1102,26 @@ mod sha2_suite {
                     ErrorCode::CzdMismatch
                 );
 
-                // Oversized revoke payload (> DEFAULT_MAX_RVK_SIZE) rejected unless max_rvk_size == 0
+                // Oversized revoke payload (> DEFAULT_MAX_RVK_SIZE) rejected by signing
+                // and by verify_coz unless max_rvk_size == 0.
                 let big_msg = "x".repeat(DEFAULT_MAX_RVK_SIZE + 10);
                 let mut big_rvk = Pay::new();
                 big_rvk.alg = Some(key.algorithm().into());
                 big_rvk.rvk = Some(1_700_000_000);
                 big_rvk.msg = Some(big_msg);
-                let big_coz = key.sign_pay_raw(&big_rvk).unwrap();
+                assert_eq!(
+                    key.sign_pay_raw(&big_rvk).unwrap_err().code(),
+                    ErrorCode::RevokeSize
+                );
+                let big_pay_bytes = big_rvk.to_json_bytes().unwrap();
+                let big_cad =
+                    <<$alg_ty as SymmetricAlgorithm>::Hash as HashAlgorithm>::hash(&big_pay_bytes);
+                let big_sig = key.sign(&big_cad).unwrap();
+                let big_coz = Coz {
+                    pay: Some(big_pay_bytes),
+                    sig: Some(NonEmptyB64::new(big_sig).unwrap()),
+                    ..Coz::default()
+                };
                 assert_eq!(
                     key.verify_coz(&big_coz).unwrap_err().code(),
                     ErrorCode::RevokeSize

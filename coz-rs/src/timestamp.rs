@@ -112,11 +112,20 @@ impl Timestamp {
 
     /// Parse a strict canonical JSON integer token into a [`Timestamp`].
     ///
-    /// Accepts only `"0"` or `[1-9][0-9]*` (after trimming optional JSON
+    /// Validates strict Coz 1.0 JSON syntax first
+    /// ([`ErrorCode::Json`](crate::ErrorCode::Json) /
+    /// [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate)), then accepts
+    /// only `"0"` or `[1-9][0-9]*` (after trimming optional RFC 8259
     /// whitespace ` `, `\t`, `\n`, `\r`) with value `<= MAX_SAFE_TIMESTAMP`.
-    /// Rejects `-0`, `-1`, `1.0`, `1e2`, `01`, `+1`, `null`, strings, and
-    /// out-of-range integers with [`ErrorCode::Timestamp`](crate::ErrorCode::Timestamp).
+    /// Rejects valid non-canonical JSON tokens (`-0`, `-1`, `1.0`, `1e2`,
+    /// `null`, strings, booleans, arrays, objects, and out-of-range integers)
+    /// with [`ErrorCode::Timestamp`](crate::ErrorCode::Timestamp).
     pub fn parse_json_bytes(raw: &[u8]) -> Result<Self> {
+        crate::raw::check_json_value(raw)?;
+        Self::parse_json_bytes_prevalidated(raw)
+    }
+
+    pub(crate) fn parse_json_bytes_prevalidated(raw: &[u8]) -> Result<Self> {
         let trimmed = trim_json_ws(raw);
         if trimmed.is_empty() {
             return Err(Error::InvalidTimestamp("must be an integer".into()));
@@ -282,17 +291,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_json_bytes_rejects_non_canonical() {
-        for bad in [
-            "",
-            "   ",
+    fn parse_json_bytes_rejects_non_canonical_and_invalid_json() {
+        for bad_ts in [
             "-0",
             "-1",
-            "+0",
-            "+1",
-            "00",
-            "01",
-            "0123",
             "1.0",
             "1.5",
             "1e2",
@@ -307,9 +309,19 @@ mod tests {
             "{}",
             "[]",
         ] {
-            let err = Timestamp::parse_json_bytes(bad.as_bytes()).unwrap_err();
-            assert_eq!(err.code(), ErrorCode::Timestamp, "input: {bad}");
+            let err = Timestamp::parse_json_bytes(bad_ts.as_bytes()).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Timestamp, "input: {bad_ts}");
         }
+        for bad_json in ["", "   ", "+0", "+1", "00", "01", "0123", "nope", "0 1"] {
+            let err = Timestamp::parse_json_bytes(bad_json.as_bytes()).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::Json, "input: {bad_json:?}");
+        }
+        assert_eq!(
+            Timestamp::parse_json_bytes(br#"{"a":1,"a":2}"#)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Duplicate
+        );
     }
 
     #[test]

@@ -23,8 +23,11 @@ use rand_core::{CryptoRng, Rng};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "std")]
+use crate::alg::FallibleSysRng;
 use crate::alg::{
     DynCryptoRng, DynHashAlg, DynSigAlg, DynSymAlg, HashAlgorithm, MIN_SYM_PRV_SIZE, Registry,
     SigningAlgorithm,
@@ -34,7 +37,7 @@ use crate::canon::{gen_czd_with_hash, resolve_hash_alg};
 use crate::coz::{Coz, DEFAULT_MAX_RVK_SIZE, Pay, with_pointer};
 use crate::error::{Error, Result};
 use crate::raw;
-use crate::revoke::REVOKE_PUB_MAX;
+use crate::revoke::{REVOKE_PUB_MAX, validate_revoke_size};
 use crate::timestamp::Timestamp;
 
 /// Fixed public constant signed during [`Key::valid`] self-checks (matches
@@ -43,16 +46,15 @@ const VALID_TEST_MSG: &[u8] =
     b"7AtyaCHO2BAG06z0W1tOQlZFWbhxGgqej4k9-HWP3DE-zshRbrE-69DIfgY704_FDYez7h_rEI1WQVKhv5Hd5Q";
 
 /// Deterministic stateful non-zero RNG (SplitMix64 counter stream) used
-/// *exclusively* in `#![no_std]` builds for [`Key::valid`]'s self-check over
+/// *exclusively* for [`Key::valid`] and [`Key::consistent`] self-checks over
 /// the fixed public constant `VALID_TEST_MSG`. Never used for key generation
-/// or user signing.
-#[cfg(not(feature = "std"))]
-struct NoStdSelfTestRng {
+/// or user signing, eliminating OS RNG syscalls and panic paths during
+/// untrusted wire deserialization.
+struct SelfTestRng {
     state: u64,
 }
 
-#[cfg(not(feature = "std"))]
-impl NoStdSelfTestRng {
+impl SelfTestRng {
     const fn new() -> Self {
         Self {
             state: 0x9e37_79b9_7f4a_7c15,
@@ -68,8 +70,7 @@ impl NoStdSelfTestRng {
     }
 }
 
-#[cfg(not(feature = "std"))]
-impl rand_core::TryRng for NoStdSelfTestRng {
+impl rand_core::TryRng for SelfTestRng {
     type Error = core::convert::Infallible;
 
     fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
@@ -89,8 +90,7 @@ impl rand_core::TryRng for NoStdSelfTestRng {
     }
 }
 
-#[cfg(not(feature = "std"))]
-impl rand_core::TryCryptoRng for NoStdSelfTestRng {}
+impl rand_core::TryCryptoRng for SelfTestRng {}
 
 // ============================================================================
 // Thumbprint
@@ -102,6 +102,12 @@ impl rand_core::TryCryptoRng for NoStdSelfTestRng {}
 /// `{"alg":"<alg>","pub":"<b64ut(pub)>"}` under the algorithm's partner hash.
 /// For symmetric keys, `tmb` is `HMAC(prv, {"alg":"<alg>"})` under the
 /// algorithm's partner hash.
+///
+/// Note that `serde::Deserialize` delegates to [`NonEmptyB64`], where JSON
+/// deserializers unescape string escapes such as `\u0041` before visiting
+/// `&str`. Wire-level Coz parsing via [`Key::from_json_bytes`] and
+/// [`Pay::from_json_bytes`] validates raw JSON tokens directly and rejects
+/// escaped `b64ut` strings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[must_use = "thumbprints are unique key identifiers and should not be discarded"]
 pub struct Thumbprint(#[serde(with = "crate::b64::non_empty")] Vec<u8>);
@@ -110,6 +116,14 @@ impl Thumbprint {
     /// Create a thumbprint from raw digest bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self(bytes)
+    }
+
+    /// Compare two thumbprints in constant time using [`subtle::ConstantTimeEq`].
+    ///
+    /// Recommended whenever comparing symmetric key thumbprints (`HMAC` tags).
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        bool::from(self.0.as_slice().ct_eq(other.0.as_slice()))
     }
 
     /// Borrow the raw bytes of the thumbprint.
@@ -241,8 +255,9 @@ fn symmetric_thumbprint_bytes(
 /// `alg`, `prv`, `now`, `tag`, `rvk`, `tmb`, `typ`, `pub`.
 ///
 /// Private key bytes are wrapped in [`Zeroizing`] and wiped on drop; [`Debug`]
-/// redacts `prv`.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// redacts `prv`; [`PartialEq`] compares `prv` in constant time via
+/// [`subtle::ConstantTimeEq`].
+#[derive(Clone, Default, Eq)]
 pub struct Key {
     /// Specific key algorithm (e.g. `"ES256"`, `"Ed25519"`).
     pub alg: Option<String>,
@@ -262,6 +277,29 @@ pub struct Key {
     pub pub_key: Option<Vec<u8>>,
 }
 
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        let prv_eq = match (&self.prv, &other.prv) {
+            (Some(a), Some(b)) => bool::from(a.as_slice().ct_eq(b.as_slice())),
+            (None, None) => true,
+            _ => false,
+        };
+        let tmb_eq = match (&self.tmb, &other.tmb) {
+            (Some(a), Some(b)) => a.ct_eq(b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.alg == other.alg
+            && prv_eq
+            && self.now == other.now
+            && self.tag == other.tag
+            && self.rvk == other.rvk
+            && tmb_eq
+            && self.typ == other.typ
+            && self.pub_key == other.pub_key
+    }
+}
+
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Key")
@@ -278,6 +316,12 @@ impl fmt::Debug for Key {
 }
 
 impl Serialize for Key {
+    /// Serializes a Coz 1.0 [`Key`] via `serde`.
+    ///
+    /// Note that generic `serde` serializers (such as `serde_json::to_vec`) do
+    /// not zeroize their output buffers on drop. When serializing private keys,
+    /// prefer [`Key::to_json_bytes`], which pre-sizes and returns a
+    /// [`Zeroizing<Vec<u8>>`] directly.
     fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
         let mut count = 0usize;
         if self.alg.is_some() {
@@ -349,10 +393,15 @@ impl Serialize for Key {
 
 impl<'de> Deserialize<'de> for Key {
     /// Strictly deserializes a Coz 1.0 `Key` JSON object using
-    /// [`Registry::standard`].
+    /// [`Registry::standard`] (cached via `OnceLock` when `std` is enabled).
+    ///
+    /// Note that `serde::Deserialize` buffers the raw JSON through
+    /// `Box<RawValue>`, which is not zeroized on drop. For private keys
+    /// containing `"prv"`, prefer [`Key::from_json_bytes`] over a
+    /// caller-managed zeroizing buffer.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        Key::from_json_bytes(raw.get().as_bytes(), &Registry::standard())
+        Registry::with_standard(|reg| Key::from_json_bytes(raw.get().as_bytes(), reg))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -375,7 +424,7 @@ impl Key {
         rng: &mut dyn DynCryptoRng,
     ) -> Result<Self> {
         if let Some(sym) = registry.sym(alg) {
-            let prv = Zeroizing::new(sym.generate(rng)?);
+            let prv = sym.generate(rng)?;
             let mut key = Self {
                 alg: Some(String::from(alg)),
                 prv: Some(prv),
@@ -393,7 +442,7 @@ impl Key {
         let (prv, pub_bytes) = sig.generate(rng)?;
         let mut key = Self {
             alg: Some(String::from(alg)),
-            prv: Some(Zeroizing::new(prv)),
+            prv: Some(prv),
             now,
             pub_key: Some(pub_bytes),
             ..Self::default()
@@ -406,9 +455,10 @@ impl Key {
     /// UTC timestamp.
     #[cfg(feature = "std")]
     pub fn generate(alg: &str, registry: &Registry) -> Result<Self> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        Self::generate_with_rng(alg, Some(now), registry, &mut rng)
+        let res = Self::generate_with_rng(alg, Some(now), registry, &mut rng);
+        rng.finish(res)
     }
 
     /// Strictly parse a Coz 1.0 `Key` JSON object against `registry`.
@@ -417,55 +467,60 @@ impl Key {
     /// - Invalid JSON/UTF-8, lone surrogate, or trailing data -> [`ErrorCode::Json`](crate::ErrorCode::Json)
     /// - Duplicate member name at any depth -> [`ErrorCode::Duplicate`](crate::ErrorCode::Duplicate)
     /// - Strict `docs/field_validation.md` checks on all standard fields
+    /// - Scans member spans in place without copying `"prv"` into temporary
+    ///   heap buffers, and decodes `"prv"` directly into [`Zeroizing<Vec<u8>>`]
     /// - When `key.alg` is present, runs [`Key::consistent`] atomically (sets
     ///   `tmb` and derives `pub` from `prv` when applicable)
     /// - When `key.alg` is absent, performs type/format checks only
     pub fn from_json_bytes(input: &[u8], registry: &Registry) -> Result<Self> {
-        let members = raw::zeroizing_members(input)?;
+        let spans = raw::member_spans(input)?;
         let mut key = Self::default();
 
-        for m in members.as_slice() {
+        for m in spans {
+            let raw_slice = input
+                .get(m.raw_range)
+                .ok_or_else(|| Error::Canonicalization("invalid member range".into()))?;
             match m.name.as_str() {
                 "alg" => {
                     let s =
-                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/alg", e))?;
+                        raw::decode_json_string(raw_slice).map_err(|e| with_pointer("/alg", e))?;
                     if s.is_empty() {
                         return Err(Error::Empty("/alg: must not be empty".into()));
                     }
                     key.alg = Some(s);
                 },
                 "prv" => {
-                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                    let prv = b64::decode_json_bytes_zeroizing_prevalidated(raw_slice)
                         .map_err(|e| with_pointer("/prv", e))?;
-                    key.prv = Some(Zeroizing::new(ne.into_bytes()));
+                    key.prv = Some(prv);
                 },
                 "now" => {
-                    let ts = Timestamp::parse_json_bytes(&m.value)
+                    let ts = Timestamp::parse_json_bytes_prevalidated(raw_slice)
                         .map_err(|e| with_pointer("/now", e))?;
                     key.now = Some(ts);
                 },
                 "tag" => {
                     let s =
-                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/tag", e))?;
+                        raw::decode_json_string(raw_slice).map_err(|e| with_pointer("/tag", e))?;
                     key.tag = Some(s);
                 },
                 "rvk" => {
-                    let ts = Timestamp::parse_json_bytes(&m.value)
+                    let ts = Timestamp::parse_json_bytes_prevalidated(raw_slice)
                         .map_err(|e| with_pointer("/rvk", e))?;
                     key.rvk = Some(ts);
                 },
                 "tmb" => {
-                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                    let ne = NonEmptyB64::decode_json_bytes_prevalidated(raw_slice)
                         .map_err(|e| with_pointer("/tmb", e))?;
                     key.tmb = Some(Thumbprint::from_bytes(ne.into_bytes()));
                 },
                 "typ" => {
                     let s =
-                        raw::decode_json_string(&m.value).map_err(|e| with_pointer("/typ", e))?;
+                        raw::decode_json_string(raw_slice).map_err(|e| with_pointer("/typ", e))?;
                     key.typ = Some(s);
                 },
                 "pub" => {
-                    let ne = NonEmptyB64::decode_json_bytes(&m.value)
+                    let ne = NonEmptyB64::decode_json_bytes_prevalidated(raw_slice)
                         .map_err(|e| with_pointer("/pub", e))?;
                     key.pub_key = Some(ne.into_bytes());
                 },
@@ -479,9 +534,10 @@ impl Key {
         Ok(key)
     }
 
-    /// Convenience wrapper parsing a JSON string against [`Registry::standard`].
+    /// Convenience wrapper parsing a JSON string against [`Registry::standard`]
+    /// (cached via `OnceLock` when `std` is enabled).
     pub fn from_json(input: &str) -> Result<Self> {
-        Self::from_json_bytes(input.as_bytes(), &Registry::standard())
+        Registry::with_standard(|reg| Self::from_json_bytes(input.as_bytes(), reg))
     }
 
     /// Atomically replace `self` with a key parsed from `input` against
@@ -495,8 +551,74 @@ impl Key {
     /// Serialize this key to compact Coz 1.0 JSON bytes in canonical Go `Key`
     /// struct order (`alg`, `prv`, `now`, `tag`, `rvk`, `tmb`, `typ`, `pub`),
     /// without HTML-escaping `<`, `>`, or `&`.
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
-        let mut out = Zeroizing::new(Vec::new());
+    ///
+    /// Pre-sizes the output buffer to the exact serialized byte length and
+    /// returns [`Zeroizing<Vec<u8>>`] so `b64ut(prv)` never triggers heap
+    /// reallocations and is wiped on drop.
+    pub fn to_json_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        if let Some(ref alg) = self.alg {
+            if alg.is_empty() {
+                return Err(Error::Empty("/alg: must not be empty".into()));
+            }
+        }
+        let encoded_prv = match self.prv.as_ref() {
+            Some(prv) => {
+                if prv.is_empty() {
+                    return Err(Error::Empty("/prv: must not be empty".into()));
+                }
+                Some(Zeroizing::new(b64::encode(prv)))
+            },
+            None => None,
+        };
+        let now_str = self.now.map(|n| format!("{n}"));
+        let rvk_str = self.rvk.map(|r| format!("{r}"));
+        let tmb_str = match self.tmb.as_ref() {
+            Some(tmb) => Some(tmb.to_non_empty_b64()?.encode()),
+            None => None,
+        };
+        let pub_str = match self.pub_key.as_ref() {
+            Some(pub_key) => Some(NonEmptyB64::new(pub_key.clone())?.encode()),
+            None => None,
+        };
+
+        // Pre-compute exact serialized size so the output Vec never reallocates
+        // after writing `prv`.
+        let mut cap = 2usize; // `{}`
+        let mut field_count = 0usize;
+        let mut add_field = |val_len: usize| {
+            if field_count > 0 {
+                cap += 1; // `,`
+            }
+            field_count += 1;
+            cap += 5 + 1 + val_len; // `"xxx":val` (all 8 Key names are 3 ASCII chars)
+        };
+
+        if let Some(ref alg) = self.alg {
+            add_field(raw::encoded_json_string_len(alg));
+        }
+        if let Some(ref prv) = encoded_prv {
+            add_field(raw::encoded_json_string_len(prv.as_str()));
+        }
+        if let Some(ref now) = now_str {
+            add_field(now.len());
+        }
+        if let Some(ref tag) = self.tag {
+            add_field(raw::encoded_json_string_len(tag));
+        }
+        if let Some(ref rvk) = rvk_str {
+            add_field(rvk.len());
+        }
+        if let Some(ref tmb) = tmb_str {
+            add_field(raw::encoded_json_string_len(tmb));
+        }
+        if let Some(ref typ) = self.typ {
+            add_field(raw::encoded_json_string_len(typ));
+        }
+        if let Some(ref pub_s) = pub_str {
+            add_field(raw::encoded_json_string_len(pub_s));
+        }
+
+        let mut out = Zeroizing::new(Vec::with_capacity(cap));
         out.push(b'{');
         let mut first = true;
 
@@ -510,49 +632,40 @@ impl Key {
         };
 
         if let Some(ref alg) = self.alg {
-            if alg.is_empty() {
-                return Err(Error::Empty("/alg: must not be empty".into()));
-            }
             write_key(&mut out, "alg");
             raw::encode_json_string(alg, &mut out);
         }
-        if let Some(ref prv) = self.prv {
-            if prv.is_empty() {
-                return Err(Error::Empty("/prv: must not be empty".into()));
-            }
-            let encoded = Zeroizing::new(b64::encode(prv));
+        if let Some(ref prv) = encoded_prv {
             write_key(&mut out, "prv");
-            raw::encode_json_string(encoded.as_str(), &mut out);
+            raw::encode_json_string(prv.as_str(), &mut out);
         }
-        if let Some(now) = self.now {
+        if let Some(ref now) = now_str {
             write_key(&mut out, "now");
-            out.extend_from_slice(format!("{now}").as_bytes());
+            out.extend_from_slice(now.as_bytes());
         }
         if let Some(ref tag) = self.tag {
             write_key(&mut out, "tag");
             raw::encode_json_string(tag, &mut out);
         }
-        if let Some(rvk) = self.rvk {
+        if let Some(ref rvk) = rvk_str {
             write_key(&mut out, "rvk");
-            out.extend_from_slice(format!("{rvk}").as_bytes());
+            out.extend_from_slice(rvk.as_bytes());
         }
-        if let Some(ref tmb) = self.tmb {
-            let ne = tmb.to_non_empty_b64()?;
+        if let Some(ref tmb) = tmb_str {
             write_key(&mut out, "tmb");
-            raw::encode_json_string(&ne.encode(), &mut out);
+            raw::encode_json_string(tmb, &mut out);
         }
         if let Some(ref typ) = self.typ {
             write_key(&mut out, "typ");
             raw::encode_json_string(typ, &mut out);
         }
-        if let Some(ref pub_key) = self.pub_key {
-            let ne = NonEmptyB64::new(pub_key.clone())?;
+        if let Some(ref pub_s) = pub_str {
             write_key(&mut out, "pub");
-            raw::encode_json_string(&ne.encode(), &mut out);
+            raw::encode_json_string(pub_s, &mut out);
         }
 
         out.push(b'}');
-        Ok(core::mem::take(&mut *out))
+        Ok(out)
     }
 
     /// Return `true` if this key is marked as revoked (`rvk` in `1..=2^53 - 1`).
@@ -636,7 +749,9 @@ impl Key {
     /// Cryptographically validate a private key by signing a fixed test message
     /// and verifying the signature, using a caller-provided [`DynCryptoRng`].
     ///
-    /// Always returns `false` for public-only keys.
+    /// Evaluates key material validity even if `self.rvk` is set (so revoked
+    /// keys remain verifiable for consistency); always returns `false` for
+    /// public-only keys.
     #[must_use]
     pub fn valid_with_rng(&self, registry: &Registry, rng: &mut dyn DynCryptoRng) -> bool {
         let Some(alg_name) = self.alg.as_deref().filter(|a| !a.is_empty()) else {
@@ -649,7 +764,7 @@ impl Key {
         if digest.is_empty() {
             return false;
         }
-        let Ok(sig) = self.sign_with_rng(&digest, registry, rng) else {
+        let Ok(sig) = self.sign_with_rng_unchecked_rvk(&digest, registry, rng) else {
             return false;
         };
         self.verify(&digest, &sig, registry)
@@ -661,16 +776,8 @@ impl Key {
     /// Always returns `false` for public-only keys.
     #[must_use]
     pub fn valid(&self, registry: &Registry) -> bool {
-        #[cfg(feature = "std")]
-        {
-            let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-            self.valid_with_rng(registry, &mut rng)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            let mut rng = NoStdSelfTestRng::new();
-            self.valid_with_rng(registry, &mut rng)
-        }
+        let mut rng = SelfTestRng::new();
+        self.valid_with_rng(registry, &mut rng)
     }
 
     /// Verify internal consistency of all present key fields against `registry`
@@ -689,16 +796,8 @@ impl Key {
     ///    `tmb`-only -> check length against partner hash size (`ErrorCode::Key`)
     /// 4. Atomic: on any error, `self` is left completely unchanged.
     pub fn consistent(&mut self, registry: &Registry) -> Result<()> {
-        #[cfg(feature = "std")]
-        {
-            let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-            self.consistent_with_rng(registry, &mut rng)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            let mut rng = NoStdSelfTestRng::new();
-            self.consistent_with_rng(registry, &mut rng)
-        }
+        let mut rng = SelfTestRng::new();
+        self.consistent_with_rng(registry, &mut rng)
     }
 
     /// Same as [`Key::consistent`], using an explicit [`DynCryptoRng`] for the
@@ -752,9 +851,15 @@ impl Key {
             }
             pub_local = Some(derived.clone());
 
-            let mut copy = self.clone();
-            copy.pub_key = Some(derived);
-            if !copy.valid_with_rng(registry, rng) {
+            let hash = resolve_hash_alg(registry, &alg_name)?;
+            let test_digest = hash.hash(VALID_TEST_MSG);
+            if test_digest.is_empty() {
+                return Err(Error::KeyInconsistent("Consistent: key is invalid".into()));
+            }
+            let test_sig = sig
+                .sign_with_rng(prv, &test_digest, rng)
+                .map_err(|_| Error::KeyInconsistent("Consistent: key is invalid".into()))?;
+            if !sig.verify(&derived, &test_digest, &test_sig) {
                 return Err(Error::KeyInconsistent("Consistent: key is invalid".into()));
             }
         }
@@ -817,7 +922,7 @@ impl Key {
             let calc_tmb =
                 symmetric_thumbprint_bytes(sym, alg_name, prv_bytes, None, "Consistent")?;
             if let Some(given) = given_tmb {
-                if *given != calc_tmb {
+                if !given.ct_eq(&calc_tmb) {
                     return Err(Error::ThumbprintMismatch {
                         expected: calc_tmb.to_b64(),
                         actual: given.to_b64(),
@@ -837,12 +942,7 @@ impl Key {
         Ok(())
     }
 
-    /// Raw low-level sign of `digest` (`cad`) using `rng` and `registry`.
-    ///
-    /// Does not check revocation or payload fields; use [`Key::sign_pay`],
-    /// [`Key::sign_pay_raw`], [`Key::sign_pay_json`], or [`Key::sign_coz`]
-    /// for full Coz signing.
-    pub fn sign_with_rng(
+    fn sign_with_rng_unchecked_rvk(
         &self,
         digest: &[u8],
         registry: &Registry,
@@ -882,19 +982,40 @@ impl Key {
                 prv.len()
             )));
         }
-        if let Some(pub_bytes) = self.pub_key.as_deref() {
-            if pub_bytes.len() == params.pub_size {
-                return sig.sign_with_pub_and_rng(prv, pub_bytes, digest, rng);
-            }
-        }
+        sig.check_private(prv)?;
+        // Never forward unvalidated mutable `self.pub_key` into
+        // `sign_with_pub_and_rng`; that optimization is reserved for
+        // invariant-bound `SigningKey<A>`.
         sig.sign_with_rng(prv, digest, rng)
     }
 
+    /// Raw low-level sign of `digest` (`cad`) using `rng` and `registry`.
+    ///
+    /// Refuses with [`ErrorCode::Revoked`](crate::ErrorCode::Revoked) if this
+    /// key is marked revoked (`rvk >= 1`). Use [`Key::sign_pay`],
+    /// [`Key::sign_pay_raw`], [`Key::sign_pay_json`], or [`Key::sign_coz`]
+    /// for full Coz payload signing.
+    pub fn sign_with_rng(
+        &self,
+        digest: &[u8],
+        registry: &Registry,
+        rng: &mut dyn DynCryptoRng,
+    ) -> Result<Vec<u8>> {
+        if self.is_revoked() {
+            return Err(Error::Revoked);
+        }
+        self.sign_with_rng_unchecked_rvk(digest, registry, rng)
+    }
+
     /// Raw low-level sign of `digest` (`cad`) using the OS CSPRNG.
+    ///
+    /// Refuses with [`ErrorCode::Revoked`](crate::ErrorCode::Revoked) if this
+    /// key is marked revoked (`rvk >= 1`).
     #[cfg(feature = "std")]
     pub fn sign(&self, digest: &[u8], registry: &Registry) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        self.sign_with_rng(digest, registry, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_with_rng(digest, registry, &mut rng);
+        rng.finish(res)
     }
 
     /// Raw low-level verification of `sig` over `digest` (`cad`).
@@ -967,7 +1088,7 @@ impl Key {
 
         // 5. Reject hand-built keys claiming another key's `tmb`.
         if let Some(ref key_tmb) = self.tmb {
-            if !key_tmb.as_bytes().is_empty() && *key_tmb != tmb {
+            if !key_tmb.as_bytes().is_empty() && !key_tmb.ct_eq(&tmb) {
                 return Err(Error::ThumbprintMismatch {
                     expected: tmb.to_b64(),
                     actual: key_tmb.to_b64(),
@@ -977,7 +1098,7 @@ impl Key {
 
         // 6. Check `pay.tmb` against computed `tmb` when `pay.tmb` is set.
         if let Some(ref pay_tmb) = parsed.tmb {
-            if *pay_tmb != tmb {
+            if !pay_tmb.ct_eq(&tmb) {
                 return Err(Error::ThumbprintMismatch {
                     expected: tmb.to_b64(),
                     actual: pay_tmb.to_b64(),
@@ -1009,8 +1130,10 @@ impl Key {
 
         // 9. Check `coz.czd` if given.
         if let Some(ref given_czd) = coz.czd {
-            let sig_bytes = coz.sig.as_ref().map_or(&[][..], NonEmptyB64::as_bytes);
-            let expected_czd = gen_czd_with_hash(hash, &cad, sig_bytes)?;
+            let Some(sig) = coz.sig.as_ref() else {
+                return Err(Error::CzdMismatch);
+            };
+            let expected_czd = gen_czd_with_hash(hash, &cad, sig.as_bytes())?;
             if given_czd.as_bytes() != expected_czd.as_bytes() {
                 return Err(Error::CzdMismatch);
             }
@@ -1050,7 +1173,7 @@ impl Key {
                 Some(t) => t.clone(),
                 None => self.thumbprint(registry)?,
             };
-            if tmb != *pay_tmb {
+            if !tmb.ct_eq(pay_tmb) {
                 return Err(Error::ThumbprintMismatch {
                     expected: tmb.to_b64(),
                     actual: pay_tmb.to_b64(),
@@ -1062,6 +1185,7 @@ impl Key {
             Some(b) => raw::compact_object(b)?,
             None => pay.to_json_bytes()?,
         };
+        validate_revoke_size(pay, compacted.len())?;
 
         let alg_name = self
             .alg
@@ -1099,8 +1223,9 @@ impl Key {
     /// Sign `pay` without modifying `pay.now`, using the OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn sign_pay_raw(&self, pay: &Pay, registry: &Registry) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        self.sign_pay_raw_with_rng(pay, registry, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_pay_raw_with_rng(pay, registry, &mut rng);
+        rng.finish(res)
     }
 
     /// Sign `pay`, updating `pay.now` to `now` when `pay.now` is present and
@@ -1131,9 +1256,15 @@ impl Key {
     /// `pay.now` is present and non-zero, using the OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn sign_pay(&self, pay: &mut Pay, registry: &Registry) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        self.sign_pay_with_rng(pay, now, registry, &mut rng)
+        let prev_now = pay.now;
+        let res = self.sign_pay_with_rng(pay, now, registry, &mut rng);
+        if let Err(err) = rng.check() {
+            pay.now = prev_now;
+            return Err(err);
+        }
+        res
     }
 
     /// Sign raw `pay_json`, updating `pay.now` to `now` when present and non-zero,
@@ -1157,13 +1288,15 @@ impl Key {
     /// present and non-zero, using the OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn sign_pay_json(&self, pay_json: &[u8], registry: &Registry) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        self.sign_pay_json_with_rng(pay_json, now, registry, &mut rng)
+        let res = self.sign_pay_json_with_rng(pay_json, now, registry, &mut rng);
+        rng.finish(res)
     }
 
-    /// Sign `coz.pay` in place (updating `coz.pay` if `now` was non-zero and
-    /// setting `coz.sig`), using a caller-provided [`DynCryptoRng`].
+    /// Sign `coz.pay` in place (updating `coz.pay` if `now` was non-zero,
+    /// setting `coz.sig`, and clearing stale `can`, `cad`, and `czd`), using a
+    /// caller-provided [`DynCryptoRng`].
     pub fn sign_coz_with_rng(
         &self,
         coz: &mut Coz,
@@ -1177,16 +1310,30 @@ impl Key {
         let signed = self.sign_pay_json_with_rng(pay_bytes, now, registry, rng)?;
         coz.pay = signed.pay;
         coz.sig = signed.sig;
+        coz.can = None;
+        coz.cad = None;
+        coz.czd = None;
         Ok(())
     }
 
-    /// Sign `coz.pay` in place (updating `coz.pay` if `now` was non-zero and
-    /// setting `coz.sig`), using the OS CSPRNG.
+    /// Sign `coz.pay` in place (updating `coz.pay` if `now` was non-zero,
+    /// setting `coz.sig`, and clearing stale `can`, `cad`, and `czd`), using
+    /// the OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn sign_coz(&self, coz: &mut Coz, registry: &Registry) -> Result<()> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let Some(pay_bytes) = coz.pay.as_deref() else {
+            return Err(Error::MissingPay);
+        };
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        self.sign_coz_with_rng(coz, now, registry, &mut rng)
+        let signed = self.sign_pay_json_with_rng(pay_bytes, now, registry, &mut rng);
+        let signed = rng.finish(signed)?;
+        coz.pay = signed.pay;
+        coz.sig = signed.sig;
+        coz.can = None;
+        coz.cad = None;
+        coz.czd = None;
+        Ok(())
     }
 
     /// Self-revoke this key at timestamp `now` (`>= 1`), returning a signed
@@ -1196,7 +1343,7 @@ impl Key {
     ///   `pub_key.len() <= REVOKE_PUB_MAX` (`132` bytes).
     /// - Signs with a non-revoked copy so re-revoking an already revoked key
     ///   succeeds and updates `self.rvk`.
-    /// - Leaves `self.rvk` untouched on any error.
+    /// - Atomic: leaves `self` (`pub_key`, `tmb`, `rvk`) untouched on any error.
     pub fn revoke_with_rng(
         &mut self,
         now: Timestamp,
@@ -1208,20 +1355,21 @@ impl Key {
                 "revoke timestamp must be >= 1".into(),
             ));
         }
-        self.consistent_with_rng(registry, rng)?;
+        let mut copy = self.clone();
+        copy.consistent_with_rng(registry, rng)?;
 
         let mut pay = Pay::new();
-        pay.alg = self.alg.clone();
+        pay.alg = copy.alg.clone();
         pay.now = Some(now.as_i64());
         pay.rvk = Some(now.as_i64());
-        pay.tmb = self.tmb.clone();
+        pay.tmb = copy.tmb.clone();
 
-        let is_sym = self
+        let is_sym = copy
             .alg
             .as_deref()
             .is_some_and(|a| registry.is_symmetric(a));
         if !is_sym {
-            if let Some(ref pub_bytes) = self.pub_key {
+            if let Some(ref pub_bytes) = copy.pub_key {
                 if pub_bytes.len() <= REVOKE_PUB_MAX {
                     let mut encoded = Vec::with_capacity(b64::encoded_len(pub_bytes.len()) + 2);
                     raw::encode_json_string(&b64::encode(pub_bytes), &mut encoded);
@@ -1230,11 +1378,12 @@ impl Key {
             }
         }
 
-        // Sign with a copy whose `rvk` is cleared so re-revoking works and
-        // `self` is never mutated if signing fails (e.g. missing `prv`).
-        let mut copy = self.clone();
+        // Clear `rvk` on the copy so re-revoking works and `self` is never
+        // mutated if signing fails (e.g. missing `prv`).
         copy.rvk = None;
         let coz = copy.sign_pay_raw_with_rng(&pay, registry, rng)?;
+        self.pub_key = copy.pub_key;
+        self.tmb = copy.tmb;
         self.rvk = Some(now);
         Ok(coz)
     }
@@ -1242,9 +1391,15 @@ impl Key {
     /// Self-revoke this key at the current UTC timestamp using the OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn revoke(&mut self, registry: &Registry) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        self.revoke_with_rng(now, registry, &mut rng)
+        let prev = (self.pub_key.clone(), self.tmb.clone(), self.rvk);
+        let res = self.revoke_with_rng(now, registry, &mut rng);
+        if let Err(err) = rng.check() {
+            (self.pub_key, self.tmb, self.rvk) = prev;
+            return Err(err);
+        }
+        res
     }
 
     /// Same as [`Key::revoke_with_rng`], also attaching a public-only [`Key`]
@@ -1264,9 +1419,15 @@ impl Key {
     /// Same as [`Key::revoke`], also attaching a public-only [`Key`] in `coz.key`.
     #[cfg(feature = "std")]
     pub fn revoke_with_key(&mut self, registry: &Registry) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        self.revoke_with_key_and_rng(now, registry, &mut rng)
+        let prev = (self.pub_key.clone(), self.tmb.clone(), self.rvk);
+        let res = self.revoke_with_key_and_rng(now, registry, &mut rng);
+        if let Err(err) = rng.check() {
+            (self.pub_key, self.tmb, self.rvk) = prev;
+            return Err(err);
+        }
+        res
     }
 }
 
@@ -1274,6 +1435,7 @@ fn calc_pub(sig: &dyn DynSigAlg, prv: &[u8]) -> Option<Vec<u8>> {
     if prv.len() != sig.params().prv_size {
         return None;
     }
+    sig.check_private(prv).ok()?;
     let pub_bytes = sig.derive_public(prv).ok()?;
     if pub_bytes.is_empty() {
         return None;
@@ -1421,9 +1583,11 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
             }
         }
         if let Some(ref given_czd) = coz.czd {
-            let sig_bytes = coz.sig.as_ref().map_or(&[][..], NonEmptyB64::as_bytes);
+            let Some(sig) = coz.sig.as_ref() else {
+                return Err(Error::CzdMismatch);
+            };
             let cad_b64 = b64::encode(&cad);
-            let sig_b64 = b64::encode(sig_bytes);
+            let sig_b64 = sig.encode();
             let mut buf = Vec::with_capacity(20 + cad_b64.len() + sig_b64.len());
             buf.extend_from_slice(br#"{"cad":""#);
             buf.extend_from_slice(cad_b64.as_bytes());
@@ -1468,6 +1632,7 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 /// use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, SigningAlgorithm};
 /// use coz_rs::rand_core::{CryptoRng, Rng};
 /// use coz_rs::SigningKey;
+/// use coz_rs::zeroize::Zeroizing;
 ///
 /// struct DummyHash;
 /// impl HashAlgorithm for DummyHash {
@@ -1489,8 +1654,10 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 ///         64,
 ///     );
 ///     type Hash = DummyHash;
-///     fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
-///         Ok((vec![1u8; 32], vec![2u8; 32]))
+///     fn generate<R: Rng + CryptoRng>(
+///         _rng: &mut R,
+///     ) -> coz_rs::Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+///         Ok((Zeroizing::new(vec![1u8; 32]), vec![2u8; 32]))
 ///     }
 ///     fn derive_public(_prv: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![2u8; 32]) }
 ///     fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> coz_rs::Result<Vec<u8>> {
@@ -1510,6 +1677,7 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 /// use coz_rs::alg::{AlgParams, FamAlg, GenAlg, HashAlgorithm, SigningAlgorithm};
 /// use coz_rs::rand_core::{CryptoRng, Rng};
 /// use coz_rs::SigningKey;
+/// use coz_rs::zeroize::Zeroizing;
 ///
 /// struct DummyHash;
 /// impl HashAlgorithm for DummyHash {
@@ -1531,8 +1699,10 @@ impl<A: SigningAlgorithm> VerifyingKey<A> {
 ///         64,
 ///     );
 ///     type Hash = DummyHash;
-///     fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> coz_rs::Result<(Vec<u8>, Vec<u8>)> {
-///         Ok((vec![1u8; 32], vec![2u8; 32]))
+///     fn generate<R: Rng + CryptoRng>(
+///         _rng: &mut R,
+///     ) -> coz_rs::Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+///         Ok((Zeroizing::new(vec![1u8; 32]), vec![2u8; 32]))
 ///     }
 ///     fn derive_public(_prv: &[u8]) -> coz_rs::Result<Vec<u8>> { Ok(vec![2u8; 32]) }
 ///     fn sign_with_rng<R: Rng + CryptoRng>(_: &[u8], _: &[u8], _: &mut R) -> coz_rs::Result<Vec<u8>> {
@@ -1568,15 +1738,15 @@ impl<A: SigningAlgorithm> SigningKey<A> {
     #[cfg(feature = "std")]
     pub fn generate() -> Result<Self> {
         let () = Self::VALID_PARAMS;
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        Self::generate_with_rng(&mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = Self::generate_with_rng(&mut rng);
+        rng.finish(res)
     }
 
     /// Generate a new random signing key using a custom [`CryptoRng`].
     pub fn generate_with_rng<R: Rng + CryptoRng>(rng: &mut R) -> Result<Self> {
         let () = Self::VALID_PARAMS;
-        let (prv, pub_bytes) = A::generate(rng)?;
-        let prv_bytes = Zeroizing::new(prv);
+        let (prv_bytes, pub_bytes) = A::generate(rng)?;
         let verifying_key = VerifyingKey::<A>::from_bytes(pub_bytes)?;
         Ok(Self {
             prv_bytes,
@@ -1644,6 +1814,11 @@ impl<A: SigningAlgorithm> SigningKey<A> {
         Ok(())
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn restore_rvk(&mut self, rvk: Option<Timestamp>) {
+        self.rvk = rvk;
+    }
+
     /// Convert to a wire [`Key`] (carrying `alg`, `prv`, `rvk`, `tmb`, `pub`).
     #[must_use]
     pub fn to_wire_key(&self) -> Key {
@@ -1674,8 +1849,9 @@ impl<A: SigningAlgorithm> SigningKey<A> {
     /// key has been revoked.
     #[cfg(feature = "std")]
     pub fn sign(&self, cad: &[u8]) -> Result<Vec<u8>> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        self.sign_with_rng(cad, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_with_rng(cad, &mut rng);
+        rng.finish(res)
     }
 
     /// Sign `pay` without modifying `pay.now`, using `rng`.
@@ -1689,8 +1865,9 @@ impl<A: SigningAlgorithm> SigningKey<A> {
     /// Sign `pay` without modifying `pay.now`, using the OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn sign_pay_raw(&self, pay: &Pay) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-        self.sign_pay_raw_with_rng(pay, &mut rng)
+        let mut rng = FallibleSysRng::new();
+        let res = self.sign_pay_raw_with_rng(pay, &mut rng);
+        rng.finish(res)
     }
 
     /// Sign `pay`, updating `pay.now` to `now` when non-zero, using `rng`.
@@ -1719,9 +1896,15 @@ impl<A: SigningAlgorithm> SigningKey<A> {
     /// OS CSPRNG.
     #[cfg(feature = "std")]
     pub fn sign_pay(&self, pay: &mut Pay) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        self.sign_pay_with_rng(pay, now, &mut rng)
+        let prev_now = pay.now;
+        let res = self.sign_pay_with_rng(pay, now, &mut rng);
+        if let Err(err) = rng.check() {
+            pay.now = prev_now;
+            return Err(err);
+        }
+        res
     }
 
     fn sign_pay_unchecked_rvk<R: Rng + CryptoRng>(&self, pay: &Pay, rng: &mut R) -> Result<Coz> {
@@ -1734,7 +1917,7 @@ impl<A: SigningAlgorithm> SigningKey<A> {
             }
         }
         if let Some(ref pay_tmb) = pay.tmb {
-            if *pay_tmb != self.verifying_key.thumbprint {
+            if !pay_tmb.ct_eq(&self.verifying_key.thumbprint) {
                 return Err(Error::ThumbprintMismatch {
                     expected: self.verifying_key.thumbprint.to_b64(),
                     actual: pay_tmb.to_b64(),
@@ -1742,6 +1925,7 @@ impl<A: SigningAlgorithm> SigningKey<A> {
             }
         }
         let compacted = pay.to_json_bytes()?;
+        validate_revoke_size(pay, compacted.len())?;
         let cad = <A::Hash as HashAlgorithm>::hash(&compacted);
         if cad.is_empty() {
             return Err(Error::UnknownAlg(format!(
@@ -1794,9 +1978,15 @@ impl<A: SigningAlgorithm> SigningKey<A> {
     /// CSPRNG.
     #[cfg(feature = "std")]
     pub fn revoke(&mut self) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        self.revoke_with_rng(now, &mut rng)
+        let prev_rvk = self.rvk;
+        let res = self.revoke_with_rng(now, &mut rng);
+        if let Err(err) = rng.check() {
+            self.rvk = prev_rvk;
+            return Err(err);
+        }
+        res
     }
 
     /// Same as [`SigningKey::revoke_with_rng`], also attaching a public-only
@@ -1815,9 +2005,15 @@ impl<A: SigningAlgorithm> SigningKey<A> {
     /// in `coz.key`.
     #[cfg(feature = "std")]
     pub fn revoke_with_key(&mut self) -> Result<Coz> {
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = FallibleSysRng::new();
         let now = Timestamp::now()?;
-        self.revoke_with_key_and_rng(now, &mut rng)
+        let prev_rvk = self.rvk;
+        let res = self.revoke_with_key_and_rng(now, &mut rng);
+        if let Err(err) = rng.check() {
+            self.rvk = prev_rvk;
+            return Err(err);
+        }
+        res
     }
 }
 
@@ -1909,8 +2105,8 @@ mod thumbprint_serde_tests {
         );
         type Hash = EmptyDigestHash<EMPTY_ON_CZD>;
 
-        fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> Result<(Vec<u8>, Vec<u8>)> {
-            Ok((vec![1; 4], vec![2; 4]))
+        fn generate<R: Rng + CryptoRng>(_rng: &mut R) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+            Ok((Zeroizing::new(vec![1; 4]), vec![2; 4]))
         }
         fn derive_public(_prv: &[u8]) -> Result<Vec<u8>> {
             Ok(vec![2; 4])

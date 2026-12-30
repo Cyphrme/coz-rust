@@ -313,7 +313,11 @@ proptest! {
                 prop_assert_eq!(reparsed, decoded);
             }
             Err(err) => {
-                prop_assert_eq!(err.code(), ErrorCode::Type);
+                prop_assert!(
+                    matches!(err.code(), ErrorCode::Type | ErrorCode::Json | ErrorCode::Duplicate),
+                    "unexpected B64 JSON error code: {:?}",
+                    err.code()
+                );
             }
         }
 
@@ -341,7 +345,10 @@ proptest! {
             }
             Err(err) => {
                 prop_assert!(
-                    matches!(err.code(), ErrorCode::Type | ErrorCode::Empty),
+                    matches!(
+                        err.code(),
+                        ErrorCode::Type | ErrorCode::Empty | ErrorCode::Json | ErrorCode::Duplicate
+                    ),
                     "unexpected NonEmptyB64 JSON error code: {:?}",
                     err.code()
                 );
@@ -397,9 +404,9 @@ fn b64_rejects_non_string_json_and_empty_non_empty_b64() {
         b"\"AA==\"",
         b"\"A\"",
         b"\"+/\"",
-        b"\"AA\n\"",
-        b"\"AA\r\"",
-        b"\"",
+        br#""AA\n""#,
+        br#""AA\r""#,
+        br#""\u0041A""#,
     ] {
         assert_eq!(
             B64::decode_json_bytes(bad).unwrap_err().code(),
@@ -412,6 +419,20 @@ fn b64_rejects_non_string_json_and_empty_non_empty_b64() {
             ErrorCode::Type,
             "NonEmptyB64 should reject {:?} with TYPE",
             String::from_utf8_lossy(bad)
+        );
+    }
+    for bad_json in [b"\"AA\n\"".as_slice(), b"\"AA\r\"", b"\"", b"nope", b""] {
+        assert_eq!(
+            B64::decode_json_bytes(bad_json).unwrap_err().code(),
+            ErrorCode::Json,
+            "B64 should reject invalid JSON {:?} with JSON",
+            String::from_utf8_lossy(bad_json)
+        );
+        assert_eq!(
+            NonEmptyB64::decode_json_bytes(bad_json).unwrap_err().code(),
+            ErrorCode::Json,
+            "NonEmptyB64 should reject invalid JSON {:?} with JSON",
+            String::from_utf8_lossy(bad_json)
         );
     }
 
@@ -466,7 +487,14 @@ proptest! {
                 prop_assert_eq!(out.as_bytes(), trim_json_ws(&raw));
             }
             Err(err) => {
-                prop_assert_eq!(err.code(), ErrorCode::Timestamp);
+                prop_assert!(
+                    matches!(
+                        err.code(),
+                        ErrorCode::Timestamp | ErrorCode::Json | ErrorCode::Duplicate
+                    ),
+                    "unexpected Timestamp JSON error code: {:?}",
+                    err.code()
+                );
             }
         }
         if let Ok(ts) = serde_json::from_slice::<Timestamp>(&raw) {
@@ -500,8 +528,6 @@ proptest! {
         );
 
         for malformed in [
-            format!("0{base}"),
-            format!("+{base}"),
             format!("{base}.0"),
             format!("{base}.5"),
             format!("{base}e2"),
@@ -515,6 +541,14 @@ proptest! {
                 malformed
             );
         }
+        for invalid_json in [format!("0{base}"), format!("+{base}")] {
+            prop_assert_eq!(
+                Timestamp::parse_json_bytes(invalid_json.as_bytes()).unwrap_err().code(),
+                ErrorCode::Json,
+                "invalid JSON timestamp `{}` must fail with JSON",
+                invalid_json
+            );
+        }
     }
 }
 
@@ -522,10 +556,6 @@ proptest! {
 fn timestamp_rejects_known_edge_cases() {
     for bad in [
         b"-0".as_slice(),
-        b"00",
-        b"01",
-        b"+0",
-        b"+1",
         b"0.0",
         b"1.0",
         b"1e0",
@@ -537,7 +567,6 @@ fn timestamp_rejects_known_edge_cases() {
         b"false",
         b"\"0\"",
         b"\"\"",
-        b"",
         b"[]",
         b"{}",
     ] {
@@ -546,6 +575,14 @@ fn timestamp_rejects_known_edge_cases() {
             ErrorCode::Timestamp,
             "Timestamp should reject {:?}",
             String::from_utf8_lossy(bad)
+        );
+    }
+    for bad_json in [b"00".as_slice(), b"01", b"+0", b"+1", b""] {
+        assert_eq!(
+            Timestamp::parse_json_bytes(bad_json).unwrap_err().code(),
+            ErrorCode::Json,
+            "Timestamp should reject invalid JSON {:?}",
+            String::from_utf8_lossy(bad_json)
         );
     }
 }

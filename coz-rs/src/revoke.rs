@@ -10,6 +10,8 @@
 
 use rand_core::{CryptoRng, Rng};
 
+#[cfg(feature = "std")]
+use crate::alg::FallibleSysRng;
 use crate::alg::SigningAlgorithm;
 use crate::coz::{Coz, DEFAULT_MAX_RVK_SIZE, Pay};
 use crate::error::{Error, Result};
@@ -37,8 +39,14 @@ pub fn revoke<A: SigningAlgorithm>(key: &mut SigningKey<A>, now: Option<i64>) ->
         Some(t) => Timestamp::new(t)?,
         None => Timestamp::now()?,
     };
-    let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
-    key.revoke_with_rng(ts, &mut rng)
+    let mut rng = FallibleSysRng::new();
+    let prev_rvk = key.rvk();
+    let res = key.revoke_with_rng(ts, &mut rng);
+    if let Err(err) = rng.check() {
+        key.restore_rvk(prev_rvk);
+        return Err(err);
+    }
+    res
 }
 
 /// `#![no_std]` self-revocation helper using an explicit `now` timestamp and

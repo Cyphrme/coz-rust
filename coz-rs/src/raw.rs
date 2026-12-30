@@ -16,8 +16,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use zeroize::{Zeroize, Zeroizing};
-
 use crate::error::{Error, Result};
 
 /// Maximum JSON nesting depth accepted by the scanner (matches `serde_json`).
@@ -33,35 +31,36 @@ pub(crate) struct Member {
     /// Compacted member value (insignificant whitespace stripped, value bytes preserved).
     pub value: Vec<u8>,
     /// Byte range of the raw (uncompacted) value in the original input slice.
+    #[allow(dead_code)]
     pub raw_range: Range<usize>,
 }
 
-/// RAII guard that zeroizes every [`Member::value`] buffer on drop.
-///
-/// Used when scanning JSON objects that may contain private key material
-/// (`Key` and `Coz` envelopes) so early `?` returns and trailing-data errors
-/// never leave unzeroized copies of `"prv"` on the heap.
-pub(crate) struct ZeroizingMembers(Vec<Member>);
-
-impl ZeroizingMembers {
-    pub(crate) fn as_slice(&self) -> &[Member] {
-        &self.0
-    }
-}
-
-impl Drop for ZeroizingMembers {
-    fn drop(&mut self) {
-        for m in &mut self.0 {
-            m.value.zeroize();
-        }
-    }
+/// One top-level JSON object member located in the original input slice
+/// without copying or allocating its value bytes.
+#[derive(Debug)]
+pub(crate) struct MemberSpan {
+    /// Decoded member name (with JSON escapes unescaped).
+    pub name: String,
+    /// Byte range of the raw (uncompacted) value in the original input slice.
+    pub raw_range: Range<usize>,
 }
 
 /// Validate a single JSON value of any kind for strict Coz 1.0 JSON rules:
 /// valid UTF-8, RFC 8259 syntax, no lone surrogates, no duplicate member names
 /// at any depth, and no trailing data.
 pub(crate) fn check_json_value(input: &[u8]) -> Result<()> {
-    compact_value(input).map(drop)
+    let s = core::str::from_utf8(input).map_err(|e| bad(&format!("invalid UTF-8: {e}")))?;
+    let mut sc = Scanner::new(input, s);
+    sc.ws();
+    if sc.peek().is_none() {
+        return Err(bad("unexpected end of JSON input"));
+    }
+    sc.value(None, 0)?;
+    sc.ws();
+    if sc.i != input.len() {
+        return Err(bad("invalid data after top-level value"));
+    }
+    Ok(())
 }
 
 /// Validate and compact a single JSON value of any kind, preserving exact
@@ -74,7 +73,7 @@ pub(crate) fn compact_value(input: &[u8]) -> Result<Vec<u8>> {
         return Err(bad("unexpected end of JSON input"));
     }
     let mut out = Vec::with_capacity(input.len());
-    sc.value(&mut out, 1)?;
+    sc.value(Some(&mut out), 0)?;
     sc.ws();
     if sc.i != input.len() {
         return Err(bad("invalid data after top-level value"));
@@ -99,7 +98,7 @@ pub(crate) fn compact_object(input: &[u8]) -> Result<Vec<u8>> {
         None => Err(bad("unexpected end of JSON input")),
         Some(b'{') => {
             let mut out = Vec::with_capacity(input.len());
-            sc.object_into(&mut out, 1)?;
+            sc.object_into(Some(&mut out), 0)?;
             sc.ws();
             if sc.i != input.len() {
                 return Err(bad("invalid data after top-level value"));
@@ -107,8 +106,7 @@ pub(crate) fn compact_object(input: &[u8]) -> Result<Vec<u8>> {
             Ok(out)
         },
         Some(_) => {
-            let mut discard = Vec::new();
-            sc.value(&mut discard, 1)?;
+            sc.value(None, 0)?;
             sc.ws();
             if sc.i != input.len() {
                 return Err(bad("invalid data after top-level value"));
@@ -135,16 +133,15 @@ pub(crate) fn members(input: &[u8]) -> Result<Vec<Member>> {
     match sc.peek() {
         None => Err(bad("unexpected end of JSON input")),
         Some(b'{') => {
-            let mut members = ZeroizingMembers(sc.object(1)?);
+            let members = sc.object(0)?;
             sc.ws();
             if sc.i != input.len() {
                 return Err(bad("invalid data after top-level value"));
             }
-            Ok(core::mem::take(&mut members.0))
+            Ok(members)
         },
         Some(_) => {
-            let mut discard = Vec::new();
-            sc.value(&mut discard, 1)?;
+            sc.value(None, 0)?;
             sc.ws();
             if sc.i != input.len() {
                 return Err(bad("invalid data after top-level value"));
@@ -154,10 +151,33 @@ pub(crate) fn members(input: &[u8]) -> Result<Vec<Member>> {
     }
 }
 
-/// Same as [`members`], returning a [`ZeroizingMembers`] guard that wipes all
-/// member value buffers on drop (including early `?` error returns).
-pub(crate) fn zeroizing_members(input: &[u8]) -> Result<ZeroizingMembers> {
-    members(input).map(ZeroizingMembers)
+/// Scan a single JSON object, validating all nested values (UTF-8, RFC 8259
+/// syntax, surrogates, nesting depth, and duplicate member names at any depth)
+/// and returning each top-level member's decoded name and raw byte span without
+/// allocating or copying value bytes.
+pub(crate) fn member_spans(input: &[u8]) -> Result<Vec<MemberSpan>> {
+    let s = core::str::from_utf8(input).map_err(|e| bad(&format!("invalid UTF-8: {e}")))?;
+    let mut sc = Scanner::new(input, s);
+    sc.ws();
+    match sc.peek() {
+        None => Err(bad("unexpected end of JSON input")),
+        Some(b'{') => {
+            let spans = sc.object_spans(0)?;
+            sc.ws();
+            if sc.i != input.len() {
+                return Err(bad("invalid data after top-level value"));
+            }
+            Ok(spans)
+        },
+        Some(_) => {
+            sc.value(None, 0)?;
+            sc.ws();
+            if sc.i != input.len() {
+                return Err(bad("invalid data after top-level value"));
+            }
+            Err(Error::NotObject("must be an object".into()))
+        },
+    }
 }
 
 /// Decode a single JSON string token into a Rust `String`.
@@ -181,8 +201,7 @@ pub(crate) fn decode_json_string(raw: &[u8]) -> Result<String> {
             decoded.ok_or_else(|| bad("internal string decode failure"))
         },
         Some(_) => {
-            let mut discard = Vec::new();
-            sc.value(&mut discard, 1)?;
+            sc.value(None, 0)?;
             sc.ws();
             if sc.i != raw.len() {
                 return Err(bad("invalid data after value"));
@@ -227,8 +246,7 @@ pub(crate) fn decode_json_string_array(raw: &[u8]) -> Result<Vec<String>> {
                         }
                     },
                     Some(_) => {
-                        let mut discard = Vec::new();
-                        sc.value(&mut discard, 2)?;
+                        sc.value(None, 1)?;
                         if first_type_err.is_none() {
                             first_type_err =
                                 Some(Error::Type(format!("/{elem_idx}: must be a string")));
@@ -257,8 +275,7 @@ pub(crate) fn decode_json_string_array(raw: &[u8]) -> Result<Vec<String>> {
             Ok(out)
         },
         Some(_) => {
-            let mut discard = Vec::new();
-            sc.value(&mut discard, 1)?;
+            sc.value(None, 0)?;
             sc.ws();
             if sc.i != raw.len() {
                 return Err(bad("invalid data after value"));
@@ -266,6 +283,20 @@ pub(crate) fn decode_json_string_array(raw: &[u8]) -> Result<Vec<String>> {
             Err(Error::Type("must be an array".into()))
         },
     }
+}
+
+/// Compute the exact byte length produced by [`encode_json_string`] for `s`.
+#[must_use]
+pub(crate) fn encoded_json_string_len(s: &str) -> usize {
+    let mut len = 2 + s.len();
+    for &b in s.as_bytes() {
+        match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => len += 1,
+            0x00..=0x1f => len += 5,
+            _ => {},
+        }
+    }
+    len
 }
 
 /// Append `s` encoded as an RFC 8259 JSON string to `out`.
@@ -528,17 +559,60 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn object(&mut self, depth: usize) -> Result<Vec<Member>> {
-        if depth > MAX_JSON_DEPTH {
+    fn object_spans(&mut self, depth: usize) -> Result<Vec<MemberSpan>> {
+        let next_depth = depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
             return Err(bad("maximum JSON nesting depth exceeded"));
         }
         self.expect(b'{')?;
-        let mut out = ZeroizingMembers(Vec::new());
+        let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         self.ws();
         if self.peek() == Some(b'}') {
             self.i += 1;
-            return Ok(core::mem::take(&mut out.0));
+            return Ok(out);
+        }
+        loop {
+            self.ws();
+            let (_, decoded) = self.scan_string(true)?;
+            let name = decoded.ok_or_else(|| bad("internal key decode failure"))?;
+            if !seen.insert(name.clone()) {
+                return Err(Error::DuplicateMember(name));
+            }
+            self.ws();
+            self.expect(b':')?;
+            self.ws();
+            let raw_start = self.i;
+            self.value(None, next_depth)?;
+            let raw_end = self.i;
+            out.push(MemberSpan {
+                name,
+                raw_range: raw_start..raw_end,
+            });
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(out);
+                },
+                _ => return Err(bad("expected `,` or `}`")),
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Vec<Member>> {
+        let next_depth = depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
+            return Err(bad("maximum JSON nesting depth exceeded"));
+        }
+        self.expect(b'{')?;
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(out);
         }
         loop {
             self.ws();
@@ -552,13 +626,13 @@ impl<'a> Scanner<'a> {
             self.expect(b':')?;
             self.ws();
             let raw_start = self.i;
-            let mut value = Zeroizing::new(Vec::new());
-            self.value(&mut value, depth + 1)?;
+            let mut value = Vec::new();
+            self.value(Some(&mut value), next_depth)?;
             let raw_end = self.i;
-            out.0.push(Member {
+            out.push(Member {
                 name,
                 key,
-                value: core::mem::take(&mut *value),
+                value,
                 raw_range: raw_start..raw_end,
             });
             self.ws();
@@ -566,24 +640,29 @@ impl<'a> Scanner<'a> {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
                     self.i += 1;
-                    return Ok(core::mem::take(&mut out.0));
+                    return Ok(out);
                 },
                 _ => return Err(bad("expected `,` or `}`")),
             }
         }
     }
 
-    fn object_into(&mut self, out: &mut Vec<u8>, depth: usize) -> Result<()> {
-        if depth > MAX_JSON_DEPTH {
+    fn object_into(&mut self, mut out: Option<&mut Vec<u8>>, depth: usize) -> Result<()> {
+        let next_depth = depth + 1;
+        if next_depth > MAX_JSON_DEPTH {
             return Err(bad("maximum JSON nesting depth exceeded"));
         }
         self.expect(b'{')?;
-        out.push(b'{');
+        if let Some(buf) = out.as_deref_mut() {
+            buf.push(b'{');
+        }
         let mut seen = BTreeSet::new();
         self.ws();
         if self.peek() == Some(b'}') {
             self.i += 1;
-            out.push(b'}');
+            if let Some(buf) = out.as_deref_mut() {
+                buf.push(b'}');
+            }
             return Ok(());
         }
         let mut first = true;
@@ -594,22 +673,28 @@ impl<'a> Scanner<'a> {
             if !seen.insert(name.clone()) {
                 return Err(Error::DuplicateMember(name));
             }
-            if !first {
-                out.push(b',');
+            if let Some(buf) = out.as_deref_mut() {
+                if !first {
+                    buf.push(b',');
+                }
+                buf.extend_from_slice(key_slice);
             }
             first = false;
-            out.extend_from_slice(key_slice);
             self.ws();
             self.expect(b':')?;
-            out.push(b':');
+            if let Some(buf) = out.as_deref_mut() {
+                buf.push(b':');
+            }
             self.ws();
-            self.value(out, depth + 1)?;
+            self.value(out.as_deref_mut(), next_depth)?;
             self.ws();
             match self.peek() {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
                     self.i += 1;
-                    out.push(b'}');
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf.push(b'}');
+                    }
                     return Ok(());
                 },
                 _ => return Err(bad("expected `,` or `}`")),
@@ -617,34 +702,46 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Append one value to `out`, stripping only insignificant whitespace.
-    fn value(&mut self, out: &mut Vec<u8>, depth: usize) -> Result<()> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(bad("maximum JSON nesting depth exceeded"));
-        }
+    /// Scan one JSON value, optionally appending compacted bytes to `out`
+    /// (stripping only insignificant whitespace). When `out` is `None`,
+    /// validates syntax, UTF-8, surrogates, depth, and duplicate member names
+    /// without allocating or copying value bytes.
+    fn value(&mut self, mut out: Option<&mut Vec<u8>>, depth: usize) -> Result<()> {
         match self.peek() {
             Some(b'{') => self.object_into(out, depth),
             Some(b'[') => {
+                let next_depth = depth + 1;
+                if next_depth > MAX_JSON_DEPTH {
+                    return Err(bad("maximum JSON nesting depth exceeded"));
+                }
                 self.i += 1;
-                out.push(b'[');
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(b'[');
+                }
                 self.ws();
                 if self.peek() == Some(b']') {
                     self.i += 1;
-                    out.push(b']');
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf.push(b']');
+                    }
                     return Ok(());
                 }
                 loop {
                     self.ws();
-                    self.value(out, depth + 1)?;
+                    self.value(out.as_deref_mut(), next_depth)?;
                     self.ws();
                     match self.peek() {
                         Some(b',') => {
                             self.i += 1;
-                            out.push(b',');
+                            if let Some(buf) = out.as_deref_mut() {
+                                buf.push(b',');
+                            }
                         },
                         Some(b']') => {
                             self.i += 1;
-                            out.push(b']');
+                            if let Some(buf) = out.as_deref_mut() {
+                                buf.push(b']');
+                            }
                             return Ok(());
                         },
                         _ => return Err(bad("expected `,` or `]`")),
@@ -653,27 +750,37 @@ impl<'a> Scanner<'a> {
             },
             Some(b'"') => {
                 let (s, _) = self.scan_string(false)?;
-                out.extend_from_slice(s);
+                if let Some(buf) = out {
+                    buf.extend_from_slice(s);
+                }
                 Ok(())
             },
             Some(b't') => {
                 let lit = self.scan_literal(b"true")?;
-                out.extend_from_slice(lit);
+                if let Some(buf) = out {
+                    buf.extend_from_slice(lit);
+                }
                 Ok(())
             },
             Some(b'f') => {
                 let lit = self.scan_literal(b"false")?;
-                out.extend_from_slice(lit);
+                if let Some(buf) = out {
+                    buf.extend_from_slice(lit);
+                }
                 Ok(())
             },
             Some(b'n') => {
                 let lit = self.scan_literal(b"null")?;
-                out.extend_from_slice(lit);
+                if let Some(buf) = out {
+                    buf.extend_from_slice(lit);
+                }
                 Ok(())
             },
             Some(b'-' | b'0'..=b'9') => {
                 let num = self.scan_number()?;
-                out.extend_from_slice(num);
+                if let Some(buf) = out {
+                    buf.extend_from_slice(num);
+                }
                 Ok(())
             },
             Some(_) => Err(bad("unexpected token in JSON value")),
@@ -798,10 +905,43 @@ mod tests {
     }
 
     #[test]
-    fn deep_nesting_rejected_cleanly_without_overflow() {
-        let mut deep = vec![b'['; 300];
-        deep.extend(core::iter::repeat_n(b']', 300));
-        assert_eq!(check_json_value(&deep).unwrap_err().code(), ErrorCode::Json);
+    fn deep_nesting_boundary_accepts_128_containers_and_rejects_129() {
+        // 128 nested arrays holding a primitive scalar must succeed (matches serde_json).
+        let mut arr_128 = vec![b'['; MAX_JSON_DEPTH];
+        arr_128.push(b'1');
+        arr_128.extend(core::iter::repeat_n(b']', MAX_JSON_DEPTH));
+        assert!(check_json_value(&arr_128).is_ok());
+        assert_eq!(compact_value(&arr_128).unwrap(), arr_128);
+
+        // 129 nested arrays must fail with ErrorCode::Json.
+        let mut arr_129 = vec![b'['; MAX_JSON_DEPTH + 1];
+        arr_129.extend(core::iter::repeat_n(b']', MAX_JSON_DEPTH + 1));
+        assert_eq!(
+            check_json_value(&arr_129).unwrap_err().code(),
+            ErrorCode::Json
+        );
+
+        // 128 nested objects holding a primitive scalar must succeed.
+        let mut obj_128 = Vec::new();
+        for _ in 0..MAX_JSON_DEPTH {
+            obj_128.extend_from_slice(br#"{"a":"#);
+        }
+        obj_128.push(b'1');
+        obj_128.extend(core::iter::repeat_n(b'}', MAX_JSON_DEPTH));
+        assert!(compact_object(&obj_128).is_ok());
+        assert!(members(&obj_128).is_ok());
+
+        // 129 nested objects must fail with ErrorCode::Json.
+        let mut obj_129 = Vec::new();
+        for _ in 0..=MAX_JSON_DEPTH {
+            obj_129.extend_from_slice(br#"{"a":"#);
+        }
+        obj_129.push(b'1');
+        obj_129.extend(core::iter::repeat_n(b'}', MAX_JSON_DEPTH + 1));
+        assert_eq!(
+            compact_object(&obj_129).unwrap_err().code(),
+            ErrorCode::Json
+        );
     }
 
     #[test]

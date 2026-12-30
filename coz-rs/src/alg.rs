@@ -834,14 +834,15 @@ impl TryCryptoRng for DynRngAdapter<'_> {}
 /// Non-panicking `std` CSPRNG adapter over [`getrandom::fill`].
 ///
 /// On a healthy OS, every byte comes directly from `getrandom::fill`. If the
-/// OS entropy source fails, the first error is latched and non-zero counter
-/// bytes are returned solely so any internal rejection-sampling loop
-/// terminates cleanly; callers MUST call [`FallibleSysRng::finish`] before
+/// OS entropy source fails, the first error is latched and deterministic
+/// SplitMix64 bytes are returned solely so any internal rejection-sampling loop
+/// (including P-521's 66-byte `< order` loop) terminates cleanly; callers MUST
+/// call [`FallibleSysRng::finish`] or [`FallibleSysRng::check`] before
 /// returning so no fallback output can ever escape.
 #[cfg(feature = "std")]
 pub(crate) struct FallibleSysRng {
     err: Option<getrandom::Error>,
-    fallback_counter: u8,
+    fallback_state: u64,
 }
 
 #[cfg(feature = "std")]
@@ -849,7 +850,7 @@ impl FallibleSysRng {
     pub(crate) const fn new() -> Self {
         Self {
             err: None,
-            fallback_counter: 0,
+            fallback_state: 0x9e37_79b9_7f4a_7c15,
         }
     }
 
@@ -866,6 +867,14 @@ impl FallibleSysRng {
             return Err(Error::InvalidKey(format!("OS CSPRNG unavailable: {err}")));
         }
         res
+    }
+
+    fn next_fallback_u64(&mut self) -> u64 {
+        self.fallback_state = self.fallback_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.fallback_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
     }
 }
 
@@ -892,12 +901,9 @@ impl TryRng for FallibleSysRng {
                 Err(e) => self.err = Some(e),
             }
         }
-        for byte in dst {
-            self.fallback_counter = self.fallback_counter.wrapping_add(1);
-            if self.fallback_counter == 0 {
-                self.fallback_counter = 1;
-            }
-            *byte = self.fallback_counter;
+        for chunk in dst.chunks_mut(8) {
+            let word = self.next_fallback_u64().to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
         }
         Ok(())
     }
@@ -2927,5 +2933,36 @@ mod tests {
             is_symmetric: false,
         };
         assert_valid_hash_params(bad);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fallible_sys_rng_fallback_terminates_p521_rejection_loop_and_returns_err() {
+        for prefix_len in [0usize, 1, 16, 32, 64] {
+            let mut rng = FallibleSysRng {
+                err: Some(getrandom::Error::UNSUPPORTED),
+                fallback_state: 0x9e37_79b9_7f4a_7c15,
+            };
+            let mut prefix = alloc::vec![0u8; prefix_len];
+            rng.try_fill_bytes(&mut prefix).unwrap();
+
+            // Simulate P-521's 66-byte `< order` rejection loop (`bytes[0] < 2`).
+            let mut buf = [0u8; 66];
+            let mut draws = 0usize;
+            loop {
+                draws += 1;
+                rng.try_fill_bytes(&mut buf).unwrap();
+                if buf[0] < 2 {
+                    break;
+                }
+                assert!(
+                    draws < 2048,
+                    "fallback RNG failed to terminate P-521 rejection loop after {prefix_len}-byte prefix"
+                );
+            }
+
+            let res: Result<u8> = rng.finish(Ok(42));
+            assert_eq!(res.unwrap_err().code(), crate::ErrorCode::Key);
+        }
     }
 }

@@ -763,3 +763,57 @@ fn revoke_omits_pub_from_pay_and_embeds_public_key_in_coz_key() {
         assert!(std_emb.verify_coz(&std_cz, &reg).unwrap());
     }
 }
+
+#[test]
+fn cached_signer_and_three_block_expand_s_and_malformed_pq_sig() {
+    use coz_rs::Mldsa65Ed25519Signer;
+
+    // 1. Cached signer matches one-shot deterministic signing, produces valid
+    //    hedged signatures, and redacts secret material in Debug output.
+    let sk = decode_hex(RFC_SK_HEX);
+    let pk = decode_hex(RFC_PK_HEX);
+    let signer = Mldsa65Ed25519Signer::from_seed(&sk).unwrap();
+    assert_eq!(signer.verifying_key_bytes(), pk);
+    assert!(format!("{signer:?}").contains("[REDACTED]"));
+
+    let det_cached = signer.sign_deterministic(RFC_MSG).unwrap();
+    let det_oneshot = Mldsa65Ed25519::sign_deterministic(&sk, RFC_MSG).unwrap();
+    assert_eq!(det_cached, det_oneshot);
+    assert!(Mldsa65Ed25519::verify(&pk, RFC_MSG, &det_cached));
+
+    let mut rng = TestRng(777);
+    let hedged_a = signer.sign_with_rng(RFC_MSG, &mut rng).unwrap();
+    let hedged_b = signer.sign_with_rng(RFC_MSG, &mut rng).unwrap();
+    assert_ne!(&hedged_a[..MLDSA_SIG_SIZE], &hedged_b[..MLDSA_SIG_SIZE]);
+    assert_eq!(&hedged_a[MLDSA_SIG_SIZE..], &hedged_b[MLDSA_SIG_SIZE..]);
+    assert!(Mldsa65Ed25519::verify(&pk, RFC_MSG, &hedged_a));
+    assert!(Mldsa65Ed25519::verify(&pk, RFC_MSG, &hedged_b));
+
+    #[cfg(feature = "std")]
+    {
+        let hedged_std = signer.sign(RFC_MSG).unwrap();
+        assert!(Mldsa65Ed25519::verify(&pk, RFC_MSG, &hedged_std));
+    }
+
+    // 2. ML-DSA-65 seed `0000...36db` triggers a 3rd SHAKE256 squeeze block
+    //    inside FIPS 204 `ExpandS` (~1/11,600 keys).
+    let mut three_block_prv = [0u8; 64];
+    three_block_prv[30] = 0x36;
+    three_block_prv[31] = 0xdb;
+    three_block_prv[32..64].fill(0x5a);
+    let tb_signer = Mldsa65Ed25519Signer::from_seed(&three_block_prv).unwrap();
+    let tb_pub = Mldsa65Ed25519::derive_public(&three_block_prv).unwrap();
+    assert_eq!(tb_signer.verifying_key_bytes(), tb_pub);
+    let tb_sig = tb_signer.sign_deterministic(b"three-block-cad").unwrap();
+    assert_eq!(
+        tb_sig,
+        Mldsa65Ed25519::sign_deterministic(&three_block_prv, b"three-block-cad").unwrap()
+    );
+    assert!(Mldsa65Ed25519::verify(&tb_pub, b"three-block-cad", &tb_sig));
+
+    // 3. Valid Ed25519 half paired with malformed ML-DSA hint encoding (all 0xff
+    //    tail fails Signature::try_from before VerifyingKey::decode).
+    let mut bad_hint = det_cached;
+    bad_hint[MLDSA_SIG_SIZE - 80..MLDSA_SIG_SIZE].fill(0xff);
+    assert!(!Mldsa65Ed25519::verify(&pk, RFC_MSG, &bad_hint));
+}

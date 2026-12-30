@@ -100,7 +100,7 @@ pub fn decode(s: &str) -> Result<Vec<u8>> {
 /// [`Zeroizing<Vec<u8>>`] buffer.
 ///
 /// Unlike [`decode_bytes`], writes decoded bytes directly into a pre-sized
-/// zeroizing buffer via [`Base64UrlUnpadded::decode`] so malformed inputs
+/// zeroizing buffer via `Base64UrlUnpadded::decode` so malformed inputs
 /// (such as non-canonical trailing bits or `=` padding) wipe any partially
 /// decoded secret bytes on drop instead of leaving them on the heap.
 pub fn decode_bytes_zeroizing(src: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
